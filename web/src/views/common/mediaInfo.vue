@@ -21,12 +21,12 @@
         </div>
       </div>
 
-      <div v-if="info.videoCodec" class="mi-section">
+      <div v-if="videoCodec" class="mi-section">
         <div class="mi-section-title">视频</div>
         <div class="mi-kv">
           <div class="mi-kv-item">
             <span class="mi-k">编码</span>
-            <span class="mi-v">{{ info.videoCodec }}</span>
+            <span class="mi-v">{{ videoCodec }}</span>
           </div>
           <div class="mi-kv-item">
             <span class="mi-k">分辨率</span>
@@ -43,12 +43,12 @@
         </div>
       </div>
 
-      <div v-if="info.audioCodec" class="mi-section">
+      <div v-if="audioCodec" class="mi-section">
         <div class="mi-section-title">音频</div>
         <div class="mi-kv">
           <div class="mi-kv-item">
             <span class="mi-k">编码</span>
-            <span class="mi-v">{{ info.audioCodec }}</span>
+            <span class="mi-v">{{ audioCodec }}</span>
           </div>
           <div class="mi-kv-item">
             <span class="mi-k">采样率</span>
@@ -78,13 +78,25 @@ export default {
   },
   computed: {
     hasInfo() {
-      return this.info && (this.info.videoCodec || this.info.audioCodec || this.info.readerCount != null || this.info.bytesSpeed != null)
+      return this.info && (this.videoCodec || this.audioCodec || this.info.readerCount != null || this.info.bytesSpeed != null)
+    },
+    // 媒体节点在编解码未知时会回 "invalid" 占位，直接隐藏该段比展示假编码更诚实
+    videoCodec() {
+      return this.validCodec(this.info && this.info.videoCodec)
+    },
+    audioCodec() {
+      return this.validCodec(this.info && this.info.audioCodec)
     }
   },
   created() {
     this.getMediaInfo()
   },
   methods: {
+    validCodec(v) {
+      if (!v) return ''
+      const s = String(v).trim()
+      return /^(invalid|unknown|none|null|undefined)$/i.test(s) ? '' : s
+    },
     getMediaInfo(silent) {
       if (!this.app || !this.stream || !this.mediaServerId) {
         return
