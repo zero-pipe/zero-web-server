@@ -308,12 +308,12 @@ int hik_capture_jpeg(long user_id, long channel, int quality, char *buf, int buf
 /* ==========================================================================
  * PS PES 时间戳重定时（把设备/SDK 送的乱 PTS 抹平后再推给 ZMS）
  *
- * 背景：海康 SDK 经私有协议吐出的 PS，其 PES PTS 会周期性（~10s）出现
- * 300~800ms 的瞬时尖峰；ZMS 收流忽略 RTP 时间戳、直接用 PS 的 PES PTS，
- * 于是实时预览/下游录制都跟着“一顿一跳”。这里在发 RTP 前把 PES PTS/DTS
- * 重新定时：自适应帧间隔，超出 2*nom 的尖峰只前进 2*nom，其余记欠账随后
- * 每帧多走半帧补回——长期平均=源端平均（不漂移），局部把尖峰摊平。
- * 音视频各用一个时钟，保持各自相对关系；平稳流的增量原样通过。
+ * 背景：海康 SDK 经私有协议吐出的 PS，其 PES PTS 会周期性出现尖峰/抖动，
+ * 且整体比真实到货跑得快。实测中间经过 ZMS 时 ZMS 会用 RTP 时间戳重新导出行
+ * 时间戳，所以只改 PES PTS 不够——RTP 时间戳也要跟着同一条平滑时钟走。
+ * 做法：以本地到达时间为唯一时间基准（不信 SDK 的 PES PTS），音视频各用一条
+ * credit 时钟：把每次到货增量累进 credit 再逐帧平滑花掉，长期总时长=真实时长，
+ * 局部把尖峰/批处理摊平。RTP ts 只跟视频时钟（音频不进 RTP ts，避免两时钟来回跳）。
  * ========================================================================== */
 #define ZWS_TS_MASK (INT64_C(1) << 33)
 #define ZWS_TS_MASKV (ZWS_TS_MASK - 1)
@@ -325,20 +325,10 @@ typedef struct zws_pts_clock {
     int64_t last_raw;
     int64_t out;
     int64_t nom;
-    int64_t debt;
+    int64_t credit; /* 已到货、尚未分配到输出时间轴的真实时长(90kHz) */
 } zws_pts_clock;
 
 static int g_retime = 1; /* HIK_RETIME_PS=0 可关闭（回滚） */
-
-static int64_t zws_wrap33(int64_t a, int64_t b)
-{
-    int64_t d = (a - b) & ZWS_TS_MASKV;
-
-    if (d >= (INT64_C(1) << 32)) {
-        d -= ZWS_TS_MASK;
-    }
-    return d;
-}
 
 static int64_t zws_clamp64(int64_t v, int64_t lo, int64_t hi)
 {
@@ -347,59 +337,48 @@ static int64_t zws_clamp64(int64_t v, int64_t lo, int64_t hi)
     return v;
 }
 
-/* 输入本帧原始（33 位）时间基准，返回重定时后的 64 位输出基准（写入前再 mask）。 */
+/* 输入本帧原始（64 位到达时间，90kHz），返回重定时后的 64 位输出基准（写入前再 mask）。
+ *
+ * 设计要点（相对“记录时长要准 / 播放要顺”这对矛盾）：
+ *  - raw 是本地到达时间，长期等于真实经过时间，所以把每次 raw 增量累进 credit，
+ *    再逐帧按需“花掉”，长期输出总和 = 真实时长 —— 不会像按帧数计 nom 那样，
+ *    一次回调送多帧时把时间算成 N 倍（那会让录制跑快、时长偏短）。
+ *  - 每帧基础步长取 nom，credit 正就平滑加速（每帧至多 2*nom）、负就放慢（最低 nom/2），
+ *    不再“清零欠账 + 猛追”，把尖峰摊到多帧。
+ *  - nom 慢跟随实际步长，自适应真实帧率/SDK 批处理粒度。 */
 static int64_t zws_clock_step(zws_pts_clock *k, int64_t raw)
 {
-    int64_t delta, step;
+    int64_t elapsed, step;
 
     if (!k->inited) {
         k->inited = 1;
         k->out = raw;
         k->last_raw = raw;
         k->nom = 0;
-        k->debt = 0;
+        k->credit = 0;
         return k->out;
     }
-    delta = zws_wrap33(raw, k->last_raw);
-    if (delta <= 0) {
-        /* PTS 倒退/归零：按一帧前进，丢弃欠账，保持单调 */
-        step = k->nom > 0 ? k->nom : 3600;
-        k->debt = 0;
-    } else if (k->nom <= 0) {
-        k->nom = zws_clamp64(delta, ZWS_NOM_MIN, ZWS_NOM_MAX);
-        step = delta;
+    elapsed = raw - k->last_raw;
+    if (elapsed < 0) elapsed = 0; /* 同回调多帧(delta=0) 或异常倒退，视为 0 */
+    if (elapsed > 0) k->last_raw = raw;
+    k->credit += elapsed;
+
+    if (k->nom <= 0) {
+        /* 名义帧间隔未建立：用首个非零间隔落位，避免起步抖动 */
+        k->nom = zws_clamp64(elapsed > 0 ? elapsed : 3600, ZWS_NOM_MIN, ZWS_NOM_MAX);
+        step = k->nom;
     } else {
-        int64_t maxstep = k->nom * 2;
-
-        if (maxstep < ZWS_NOM_MIN * 2) {
-            maxstep = ZWS_NOM_MIN * 2;
-        }
-        if (delta <= maxstep) {
-            step = delta;
-            k->nom = zws_clamp64((k->nom * 7 + delta) / 8, ZWS_NOM_MIN, ZWS_NOM_MAX);
-        } else {
-            step = maxstep;
-            k->debt += delta - maxstep;
-        }
-        if (k->debt > 0) {
-            int64_t rel = k->nom / 2;
-
-            if (rel < 1) rel = 1;
-            if (rel > k->debt) rel = k->debt;
-            step += rel;
-            k->debt -= rel;
-        }
+        /* credit 是“已到货真实时长 - 已分配到输出”。正=欠账需加速追上，
+         * 负=超前需放慢；按 1/16 缓调，把尖峰/批处理摊到多帧且长期总和=真实时长。 */
+        step = k->nom + k->credit / 16;
+        if (step > k->nom * 2) step = k->nom * 2;
+        if (step < k->nom / 2) step = k->nom / 2;
+        /* 名义间隔慢跟随实际步长，自适应真实帧率/批处理粒度 */
+        k->nom = zws_clamp64((k->nom * 63 + step) / 64, ZWS_NOM_MIN, ZWS_NOM_MAX);
     }
+    k->credit -= step;
     k->out += step;
-    k->last_raw = raw;
     return k->out;
-}
-
-static int64_t zws_read_ts(const uint8_t *p)
-{
-    return ((int64_t)((p[0] >> 1) & 0x07) << 30) | ((int64_t)p[1] << 22) |
-           ((int64_t)((p[2] >> 1) & 0x7f) << 15) | ((int64_t)p[3] << 7) |
-           ((int64_t)(p[4] >> 1) & 0x7f);
 }
 
 static void zws_write_ts(uint8_t *p, int64_t v, int prefix)
@@ -412,10 +391,30 @@ static void zws_write_ts(uint8_t *p, int64_t v, int prefix)
     p[4] = (uint8_t)(((v & 0x7f) << 1) | 0x01);
 }
 
-/* 就地重写一段完整 PS pack 内所有 PES 的 PTS/DTS。 */
-static void zws_retime_ps(zws_pts_clock *vclk, zws_pts_clock *aclk, uint8_t *ps, size_t len)
+/* 本地单调时钟(毫秒)。用于按"到达时间"给帧打时间戳，绕开 SDK 送来的坏 PES PTS。 */
+static int64_t zws_mono_ms(void)
+{
+#if defined(_WIN32)
+    return (int64_t)GetTickCount64();
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+#endif
+}
+
+/* 就地重写一段完整 PS pack 内所有 PES 的 PTS/DTS。
+ * 不再使用 SDK 的 PES PTS（实测它比真实到货跑得快、还带周期性大尖峰），
+ * 改用 arr90k（本回调的本地到达时间，90kHz）。同一回调内的多帧共享同一 arr90k，
+ * zws_clock_step 用 credit 把整段到货时长在帧间摊平；跨回调则按真实到货间隔。
+ * 返回值：本 pack 内视频帧平滑后的时钟值（RTP ts 用它）；若本 pack 无视频帧返回 -1。
+ * 音频单独走 aclk，绝不参与 RTP ts —— 否则一路 RTP 在音/视两条时钟间来回跳会非单调。 */
+static int64_t zws_retime_ps(zws_pts_clock *vclk, zws_pts_clock *aclk, uint8_t *ps, size_t len,
+                             int64_t arr90k)
 {
     size_t i = 0;
+    int has_v = 0;
+    int64_t v_out = 0;
 
     while (i + 9 <= len) {
         uint8_t sid;
@@ -435,22 +434,23 @@ static void zws_retime_ps(zws_pts_clock *vclk, zws_pts_clock *aclk, uint8_t *ps,
             if ((b6 & 0xC0) == 0x80) { /* MPEG-2 PES */
                 int pdf = (b7 >> 6) & 0x03;
                 size_t p = i + 9;
+                int is_video = (sid >= 0xE0); /* 0xE0~0xEF=视频, 0xC0~0xDF=音频 */
 
                 if (pdf == 0x02 && p + 5 <= len) {
-                    int64_t orig = zws_read_ts(ps + p);
-                    zws_pts_clock *k = (sid >= 0xC0) ? aclk : vclk;
-                    int64_t nb = zws_clock_step(k, orig);
+                    zws_pts_clock *k = is_video ? vclk : aclk;
+                    int64_t nb = zws_clock_step(k, arr90k); /* 本地到达时钟，不用 SDK 的坏 PTS */
 
                     zws_write_ts(ps + p, nb, 0x2);
+                    if (is_video) { has_v = 1; v_out = nb; }
                 } else if (pdf == 0x03 && p + 10 <= len) {
-                    int64_t orig_pts = zws_read_ts(ps + p);
-                    int64_t orig_dts = zws_read_ts(ps + p + 5);
-                    int64_t off = zws_wrap33(orig_pts, orig_dts);
-                    zws_pts_clock *k = (sid >= 0xC0) ? aclk : vclk;
-                    int64_t nb = zws_clock_step(k, orig_dts); /* 以 DTS 走时钟 */
+                    zws_pts_clock *k = is_video ? vclk : aclk;
+                    int64_t nb = zws_clock_step(k, arr90k); /* 本地到达时钟 */
 
-                    zws_write_ts(ps + p, nb + off, 0x3); /* PTS 前缀 0011 */
-                    zws_write_ts(ps + p + 5, nb, 0x1);   /* DTS 前缀 0001 */
+                    /* PTS=DTS=nb：不掺设备原始 PTS-DTS（实测偶有垃圾偏移会把 PTS 带乱
+                     * → 播放器缓冲几秒后卡住）。 */
+                    zws_write_ts(ps + p, nb, 0x3);     /* PTS 前缀 0011 */
+                    zws_write_ts(ps + p + 5, nb, 0x1); /* DTS 前缀 0001 */
+                    if (is_video) { has_v = 1; v_out = nb; }
                 }
             }
             if (plen > 0) {
@@ -462,6 +462,7 @@ static void zws_retime_ps(zws_pts_clock *vclk, zws_pts_clock *aclk, uint8_t *ps,
         }
         i++;
     }
+    return has_v ? v_out : -1;
 }
 
 #if defined(_WIN32)
@@ -484,6 +485,7 @@ typedef struct zws_realplay_ctx {
     int logged_first;  /* 首次收到码流时打印一次诊断信息 */
     zws_pts_clock vclk; /* 视频 PTS 重定时时钟 */
     zws_pts_clock aclk; /* 音频 PTS 重定时时钟 */
+    int64_t mono_start_ms; /* 本地到达时钟起点(GetTickCount64)，0=未初始化 */
 } zws_realplay_ctx;
 
 static zws_realplay_ctx *g_rp[ZWS_RP_MAX];
@@ -546,15 +548,19 @@ static void zws_send_rtp_frame(zws_realplay_ctx *c, const uint8_t *ps, size_t le
         c->seq++;
         off += chunk;
     }
-    c->ts += 3600; /* 约 40ms@90kHz；ZMS 忽略此值，仅供其他端参考 */
+    /* RTP 时间戳由调用方(zws_ps_feed)按平滑时钟逐帧设置，这里不再自增。 */
 }
 
 /* 追加一段 SDK 回调数据到累积缓冲，并把其中完整的 PS pack 逐份发出去。 */
 static void zws_ps_feed(zws_realplay_ctx *c, const uint8_t *data, size_t len) {
     long first, next;
     size_t start;
+    int64_t nowms, arr90k;
 
     if (!c || len == 0) return;
+    nowms = zws_mono_ms();
+    if (c->mono_start_ms == 0) c->mono_start_ms = nowms;
+    arr90k = (nowms - c->mono_start_ms) * 90; /* 本次回调的到达时间(90kHz)，同回调多帧共享 */
     if (zws_acc_reserve(c, len) != 0) return;
     memcpy(c->acc + c->acc_len, data, len);
     c->acc_len += len;
@@ -580,7 +586,15 @@ static void zws_ps_feed(zws_realplay_ctx *c, const uint8_t *data, size_t len) {
         next = zws_find_ps_pack(c->acc, c->acc_len, start + 4);
         if (next < 0) break;
         if (g_retime) {
-            zws_retime_ps(&c->vclk, &c->aclk, c->acc + start, (size_t)next - start);
+            int64_t rt = zws_retime_ps(&c->vclk, &c->aclk, c->acc + start, (size_t)next - start,
+                                       arr90k);
+            if (rt >= 0) {
+                /* RTP ts 只跟视频平滑时钟：ZMS 按 RTP 重导出时间戳拿到的也是平滑值。
+                 * 纯音频 pack 不改 c->ts，避免在音/视两条独立时钟间来回跳导致回退。 */
+                c->ts = (uint32_t)((uint64_t)rt & 0xFFFFFFFFu);
+            }
+        } else {
+            c->ts += 3600; /* 关闭重定时：保持原来的固定步进 */
         }
         zws_send_rtp_frame(c, c->acc + start, (size_t)next - start);
         start = (size_t)next;
