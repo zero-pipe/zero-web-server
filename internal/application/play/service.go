@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"zero-web-server/internal/application/streamlifecycle"
 	domainchannel "zero-web-server/internal/domain/channel"
 	domaindevice "zero-web-server/internal/domain/device"
 	"zero-web-server/internal/dto"
@@ -30,6 +31,8 @@ type Service struct {
 	// streamModeFn 返回本级「国标配置」的媒体流传输模式（全局默认）。
 	// 为空时回退到设备自身 stream_mode 字段。
 	streamModeFn func() string
+	// lifecycle 直播流状态机（无人观看 GRACE 断流 / 起流合并锁）。可为 nil（未装配时退化为旧行为）。
+	lifecycle *streamlifecycle.Service
 }
 
 func NewService(
@@ -55,6 +58,11 @@ func NewService(
 // 未注入时回退到设备自身 stream_mode。
 func (s *Service) SetStreamModeProvider(fn func() string) {
 	s.streamModeFn = fn
+}
+
+// SetLifecycle 注入直播流状态机（无人观看 GRACE 断流 / 起流合并锁）。
+func (s *Service) SetLifecycle(lc *streamlifecycle.Service) {
+	s.lifecycle = lc
 }
 
 // resolveStreamMode 以本级「国标配置」的全局默认为准；未配置时回退设备自身 stream_mode，
@@ -143,11 +151,24 @@ func (s *Service) PrepareCascadePlay(ctx context.Context, deviceID, channelDevic
 	return answerSDP, stream, nil
 }
 
-func (s *Service) startPlay(ctx context.Context, device *domaindevice.Device, channel *domainchannel.Channel) (*dto.StreamContent, error) {
+func (s *Service) startPlay(ctx context.Context, device *domaindevice.Device, channel *domainchannel.Channel) (content *dto.StreamContent, err error) {
 	app := mediaurl.LiveApp
 	stream := mediaurl.LiveStream(device.InternalCode, channel.InternalCode)
 	if stream == "" {
 		return nil, fmt.Errorf("设备或通道内码缺失")
+	}
+
+	// 起流合并 + 状态机：同一路流串行起流，并发点播不双 INVITE；会话状态由 lifecycle 维护。
+	// ZLM 上报流到达(on_stream_changed regist=true)时置 LIVE；离开时由 lifecycle 统一善后。
+	if s.lifecycle != nil {
+		unlock := s.lifecycle.Lock(app, stream)
+		defer unlock()
+		s.lifecycle.BeginStart(app, stream)
+		defer func() {
+			if err != nil {
+				s.lifecycle.BeginStop(app, stream) // 起流失败：清会话，避免残留 STARTING
+			}
+		}()
 	}
 
 	node, err := s.media.ResolveForStream(ctx, app, stream, device.MediaServerID)
@@ -160,6 +181,9 @@ func (s *Service) startPlay(ctx context.Context, device *domaindevice.Device, ch
 		applog.Infof("[GB28181 play] skip re-INVITE, stream live app=%s stream=%s bytesSpeed=%d fps=%d readers=%d",
 			app, stream, info.BytesSpeed, info.VideoFps, info.ReaderCount)
 		s.media.BindStream(node.ID(), app, stream)
+		if s.lifecycle != nil {
+			s.lifecycle.MarkLive(app, stream)
+		}
 		content := s.buildStreamContent(app, stream, node)
 		mediaurl.LogPlayStreamPaths("[GB28181 play] reuse live URLs", app, stream, "", node.PlayURLs(app, stream))
 		return content, nil
@@ -172,6 +196,9 @@ func (s *Service) startPlay(ctx context.Context, device *domaindevice.Device, ch
 			applog.Infof("[GB28181 play] pending invite became ready, reuse stream=%s bytesSpeed=%d fps=%d %dx%d",
 				stream, info.BytesSpeed, info.VideoFps, info.Width, info.Height)
 			s.media.BindStream(node.ID(), app, stream)
+			if s.lifecycle != nil {
+				s.lifecycle.MarkLive(app, stream)
+			}
 			content := s.buildStreamContent(app, stream, node)
 			mediaurl.LogPlayStreamPaths("[GB28181 play] reuse live URLs", app, stream, "", node.PlayURLs(app, stream))
 			return content, nil
@@ -219,24 +246,26 @@ func (s *Service) startPlay(ctx context.Context, device *domaindevice.Device, ch
 	}()
 
 	pushURL := mediaurl.BuildGB28181PushURL(sdpIP, rtpPort, tcpMode)
-	// INVITE 之后 ZMS 要等摄像头发 RTP/PS 并解析出 SPS 才有可播的 SDP。这个窗口内
-	// RTSP DESCRIBE 会返回 404（active_sources=1 但 Video=false），客户端立即连接就会
-	//“第一次播放失败、第二次才成功”。这里等媒体真正就绪再返回播放地址。
-	if info := s.waitGBStreamReady(ctx, node, app, stream, gbFirstFrameWait); info != nil {
+	// GB 是设备推流，ZMS 要等 RTP/PS 到达并解析出 SPS 才可播；此前窗口内客户端连接会黑屏。
+	// 这里等媒体真正就绪(或超时)再返回地址；就绪后 on_stream_changed 也会把状态机推到 LIVE。
+	if info := s.waitGBStreamReady(ctx, node, app, stream, gbPlayFirstFrameWait); info != nil {
 		applog.Infof("[GB28181 play 5/6] stream ready stream=%s bytesSpeed=%d fps=%d %dx%d",
 			stream, info.BytesSpeed, info.VideoFps, info.Width, info.Height)
+		if s.lifecycle != nil {
+			s.lifecycle.MarkLive(app, stream)
+		}
 	} else {
 		applog.Warnf("[GB28181 play 5/6] stream not ready within wait, return URLs anyway stream=%s", stream)
 	}
-	content := s.buildStreamContent(app, stream, node)
+	content = s.buildStreamContent(app, stream, node)
 	mediaurl.LogPlayStreamPaths("[GB28181 play 6/6] URLs ready (invite async)", app, stream, pushURL, node.PlayURLs(app, stream))
 	return content, nil
 }
 
 const (
-	// gbFirstFrameWait: INVITE 到首帧 SPS 到达的就绪等待上限（实测约 10s，留裕量）。
-	// 客户端 HTTP 超时 30s，此处留出连接余量。
-	gbFirstFrameWait = 20 * time.Second
+	// gbPlayFirstFrameWait: INVITE 到首帧 SPS 到达的就绪等待上限（实测约 10s，留裕量）。
+	// 客户端 HTTP 超时 30s，此处留出连接余量。若流确实未就绪则超时返回地址由播放器等待。
+	gbPlayFirstFrameWait = 20 * time.Second
 	// gbInviteGraceWait: 已有 invite 会话但媒体未就绪时的宽限期，避免误杀正在起流的会话。
 	gbInviteGraceWait = 3 * time.Second
 	gbReadyPollTick   = 200 * time.Millisecond
@@ -282,6 +311,10 @@ func (s *Service) StopPlay(deviceID, channelDeviceID string) error {
 	stream := s.liveStreamName(deviceID, channelDeviceID)
 	if stream == "" {
 		return fmt.Errorf("设备或通道内码缺失")
+	}
+	if s.lifecycle != nil {
+		// 主动停：先摘除会话，使随后 ZLM 的离开事件不再重复善后（避免双重 BYE）。
+		s.lifecycle.BeginStop(app, stream)
 	}
 	_ = s.sip.CloseInviteSession(stream)
 	err := s.closeStream(app, stream)

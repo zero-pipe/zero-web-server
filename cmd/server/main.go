@@ -51,6 +51,7 @@ import (
 	regionapp "zero-web-server/internal/application/region"
 	snapapp "zero-web-server/internal/application/snap"
 	storagenodeapp "zero-web-server/internal/application/storagenode"
+	streamlifecycle "zero-web-server/internal/application/streamlifecycle"
 	streamproxyapp "zero-web-server/internal/application/streamproxy"
 	streampushapp "zero-web-server/internal/application/streampush"
 	upstreamapp "zero-web-server/internal/application/upstream"
@@ -341,6 +342,12 @@ func main() {
 	playbackService.SetStreamModeProvider(streamModeProvider)
 	deviceAccessService := deviceaccess.NewService(deviceService, onvifService, ipcService)
 	assetService := assetapp.NewService(assetRepo, assetProjector, drivers)
+	// 直播流生命周期中枢（对齐 WVP 模型）：无人观看决策 + 流离开善后 + 起流合并；延迟交给 ZLM。
+	streamLifecycle := streamlifecycle.NewService(assetRepo, assetService, mediaCluster)
+	assetService.SetMedia(mediaCluster)
+	assetService.SetLifecycle(streamLifecycle)
+	playService.SetLifecycle(streamLifecycle)
+	onvifService.SetLifecycle(streamLifecycle)
 	mediaSessionService := mediasessionapp.NewService(mediaServerService, assetRepo, assetService, mediaCluster, cfg.Server.Port)
 
 	cloudRecordService := cloudrecordapp.NewService(cloudRecordRepo, mediaCluster, storageNodeService, cfg.UserSettings.ServerID)
@@ -454,6 +461,7 @@ func main() {
 		UserRepo:             userRepo,
 		PublishAuth:          publishAuth,
 		StreamOnDemand:       cfg.UserSettings.StreamOnDemand,
+		StreamLifecycle:      streamLifecycle,
 		MediaBaseURL:         mediaBaseURL,
 		JWT:                  jwtManager,
 		ServerID:             cfg.UserSettings.ServerID,

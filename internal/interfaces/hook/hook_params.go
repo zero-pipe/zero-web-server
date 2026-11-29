@@ -26,9 +26,11 @@ func extractHookToken(c *gin.Context, params string) string {
 }
 
 type hookFields struct {
-	App    string
-	Stream string
-	Regist bool
+	App         string
+	Stream      string
+	Regist      bool
+	CreateStamp uint64
+	ReaderCount int
 }
 
 type recordMp4Fields struct {
@@ -52,18 +54,27 @@ func readHookFields(c *gin.Context) hookFields {
 			var payload map[string]json.RawMessage
 			if json.Unmarshal(body, &payload) == nil {
 				return hookFields{
-					App:    hookString(payload["app"]),
-					Stream: hookString(payload["stream"]),
-					Regist: hookRegist(payload["regist"]),
+					App:         hookString(payload["app"]),
+					Stream:      hookString(payload["stream"]),
+					Regist:      hookRegist(payload["regist"]),
+					CreateStamp: uint64(hookInt64(payload["createStamp"], payload["create_stamp"])),
+					ReaderCount: int(hookInt64(payload["readerCount"], payload["reader_count"], payload["totalReaderCount"])),
 				}
 			}
 		}
 	}
 	return hookFields{
-		App:    c.PostForm("app"),
-		Stream: c.PostForm("stream"),
-		Regist: hookRegistString(c.PostForm("regist")),
+		App:         c.PostForm("app"),
+		Stream:      c.PostForm("stream"),
+		Regist:      hookRegistString(c.PostForm("regist")),
+		CreateStamp: uint64(parseUint(c.PostForm("createStamp"))),
+		ReaderCount: parseUint(c.PostForm("readerCount")),
 	}
+}
+
+func parseUint(s string) int {
+	v, _ := strconv.Atoi(strings.TrimSpace(s))
+	return v
 }
 
 func readRecordMp4Fields(c *gin.Context) recordMp4Fields {

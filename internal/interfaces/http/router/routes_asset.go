@@ -22,6 +22,7 @@ func registerAssets(g *gin.RouterGroup, h *handler.AssetHandler) {
 	g.GET("/resources/:id/capabilities", h.Capabilities)
 	g.POST("/resources/:id/live/start", h.StartLive)
 	g.POST("/resources/:id/live/stop", h.StopLive)
+	g.GET("/resources/:id/live/state", h.LiveState)
 	g.GET("/resources/:id/snapshot", h.Snapshot)
 	// 云台控制（按资源 id，速度沿用前端既有取值）。
 	g.GET("/resources/:id/ptz", h.PTZ)

@@ -158,11 +158,26 @@ func (h *AssetHandler) StartLive(c *gin.Context) {
 }
 
 func (h *AssetHandler) StopLive(c *gin.Context) {
+	// body 可选 {sessionId}：用于幂等/审计，缺省兼容旧客户端。
+	var body struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = c.ShouldBindJSON(&body)
 	if err := h.svc.StopLive(c.Request.Context(), c.Param("id")); err != nil {
 		response.FromError(c, err)
 		return
 	}
-	response.OK(c, nil)
+	response.OK(c, gin.H{"ok": true})
+}
+
+// LiveState 返回一路直播流的会话状态与实时媒体信息（WVP 式状态观测）。
+func (h *AssetHandler) LiveState(c *gin.Context) {
+	state, err := h.svc.LiveState(c.Request.Context(), c.Param("id"))
+	if err != nil {
+		response.FromError(c, err)
+		return
+	}
+	response.OK(c, state)
 }
 
 // QueryRecords 检索设备录像。body: {startTime,endTime,streamType}，时间为

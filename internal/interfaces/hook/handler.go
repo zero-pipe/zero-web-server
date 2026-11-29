@@ -8,8 +8,10 @@ import (
 	publishauth "zero-web-server/internal/application/publishauth"
 	recordplanapp "zero-web-server/internal/application/recordplan"
 	storagenodeapp "zero-web-server/internal/application/storagenode"
+	streamlifecycle "zero-web-server/internal/application/streamlifecycle"
 	streamproxyapp "zero-web-server/internal/application/streamproxy"
 	streampushapp "zero-web-server/internal/application/streampush"
+	"zero-web-server/internal/mediaurl"
 	applog "zero-web-server/pkg/log"
 	"zero-web-server/pkg/response"
 
@@ -21,15 +23,17 @@ type StreamNotifier interface {
 }
 
 type Handler struct {
-	notifiers      []StreamNotifier
-	play           *playapp.Service
-	cloudRecord    *cloudrecordapp.Service
-	streamPush     *streampushapp.Service
-	streamProxy    *streamproxyapp.Service
-	recordPlan     *recordplanapp.Service
-	publishAuth    *publishauth.PublishAuth
-	mediaServer    *mediaserverapp.Service
-	storageNode    *storagenodeapp.Service
+	notifiers   []StreamNotifier
+	play        *playapp.Service
+	cloudRecord *cloudrecordapp.Service
+	streamPush  *streampushapp.Service
+	streamProxy *streamproxyapp.Service
+	recordPlan  *recordplanapp.Service
+	publishAuth *publishauth.PublishAuth
+	mediaServer *mediaserverapp.Service
+	storageNode *storagenodeapp.Service
+	// lifecycle 直播流状态机：据 on_stream_changed / on_stream_none_reader 维护状态并驱动 GRACE 断流。
+	lifecycle      *streamlifecycle.Service
 	streamOnDemand bool
 	// accessTokenCheck(token) → (有效, 是否已启用校验)；nil 表示不做接入 token 校验。
 	accessTokenCheck func(token string) (bool, bool)
@@ -47,6 +51,7 @@ func NewHandler(
 	publishAuth *publishauth.PublishAuth,
 	streamOnDemand bool,
 	accessTokenCheck func(token string) (bool, bool),
+	lifecycle *streamlifecycle.Service,
 ) *Handler {
 	notifiers := make([]StreamNotifier, 0, 4)
 	for _, n := range []StreamNotifier{play, playback, cloud, push, proxy} {
@@ -59,6 +64,7 @@ func NewHandler(
 		streamPush: push, streamProxy: proxy, recordPlan: plan,
 		mediaServer:      mediaServer,
 		storageNode:      storageNode,
+		lifecycle:        lifecycle,
 		publishAuth:      publishAuth,
 		streamOnDemand:   streamOnDemand,
 		accessTokenCheck: accessTokenCheck,
@@ -258,6 +264,9 @@ func (h *Handler) onStreamChanged(c *gin.Context) {
 	applog.Debugf("[GB28181 hook] on_stream_changed app=%s stream=%s regist=%v remote=%s",
 		app, stream, fields.Regist, c.ClientIP())
 	if fields.Regist {
+		if h.lifecycle != nil && app == mediaurl.LiveApp {
+			h.lifecycle.OnArrival(app, stream, fields.CreateStamp, fields.ReaderCount)
+		}
 		for _, n := range h.notifiers {
 			n.OnStreamStarted(app, stream)
 		}
@@ -265,6 +274,12 @@ func (h *Handler) onStreamChanged(c *gin.Context) {
 			h.play.OnBroadcastStreamArrival(app, stream)
 		}
 	} else {
+		// 流离开：媒体已由 ZLM 关闭（none_reader close=true 或设备停止），平台在此补做断流善后
+		// （GB 发 BYE / ONVIF 删代理 / 插件停 + 关 RTP 端口 + 清会话）。STARTING 期间的离开由
+		// lifecycle 判定为旧流迟到注销并跳过，避免拆掉刚开始的新会话。
+		if h.lifecycle != nil && app == mediaurl.LiveApp {
+			h.lifecycle.OnDeparture(c.Request.Context(), app, stream)
+		}
 		if h.streamPush != nil {
 			h.streamPush.OnStreamDeparture(app, stream)
 		}
@@ -289,12 +304,16 @@ func (h *Handler) onStreamNoneReader(c *gin.Context) {
 		stream = c.Query("stream")
 	}
 	closeStream := h.streamOnDemand
-	if publishauth.IsGBLiveApp(app) {
-		// GB28181 由 Go SIP 会话管理；切换播放器时会出现短暂无人观看，勿关流
-		closeStream = false
-	} else if app == "onvif" {
-		// ONVIF RTSP 拉流代理：切换 Jessibuca/H265web 时会有短暂无人观看，勿关流
-		closeStream = false
+	if publishauth.IsGBLiveApp(app) || app == "onvif" {
+		// 无人观看决策（WVP 同口径）：延迟由 ZLM 的 streamNoneReaderDelayMS 决定，
+		// 平台这里只回 close——录像中/下载不关，否则按 streamOnDemand 按需关。
+		// close=true 时 ZLM 关流 → 触发 on_stream_changed regist=false → lifecycle 善后发 BYE。
+		if h.lifecycle != nil {
+			recording := h.recordPlan != nil && h.recordPlan.Recording(app, stream)
+			closeStream = h.lifecycle.ShouldCloseNoneReader(app, stream, recording, h.streamOnDemand)
+		} else {
+			closeStream = false
+		}
 	} else if h.recordPlan != nil && h.recordPlan.Recording(app, stream) {
 		closeStream = false
 	} else if app == publishauth.LoadMP4App {

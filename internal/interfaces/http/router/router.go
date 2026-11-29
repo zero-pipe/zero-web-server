@@ -34,6 +34,7 @@ import (
 	regionapp "zero-web-server/internal/application/region"
 	snapapp "zero-web-server/internal/application/snap"
 	storagenodeapp "zero-web-server/internal/application/storagenode"
+	streamlifecycle "zero-web-server/internal/application/streamlifecycle"
 	streamproxyapp "zero-web-server/internal/application/streamproxy"
 	streampushapp "zero-web-server/internal/application/streampush"
 	upstreamapp "zero-web-server/internal/application/upstream"
@@ -72,6 +73,7 @@ type Deps struct {
 	UserRepo             *persistence.UserRepository
 	PublishAuth          *publishauth.PublishAuth
 	StreamOnDemand       bool
+	StreamLifecycle      *streamlifecycle.Service
 	MediaBaseURL         string
 	JWT                  *jwtmgr.Manager
 	ServerID             string
@@ -177,7 +179,7 @@ func Setup(r *gin.Engine, deps Deps) {
 		deps.PlayService, deps.PlaybackService, deps.CloudRecordService,
 		deps.StreamPushService, deps.StreamProxyService, deps.RecordPlanService,
 		deps.MediaServerService, deps.StorageNodeService, deps.PublishAuth, deps.StreamOnDemand,
-		accessTokenCheck,
+		accessTokenCheck, deps.StreamLifecycle,
 	)
 
 	r.GET("/health", healthHandler.Health)

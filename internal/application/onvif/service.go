@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"zero-web-server/internal/application/streamlifecycle"
 	domainonvif "zero-web-server/internal/domain/onvif"
 	domainptz "zero-web-server/internal/domain/ptz"
 	"zero-web-server/internal/domain/shared"
@@ -28,6 +29,9 @@ type Service struct {
 	media     port.MediaCluster
 	serverID  string
 	proxyKeys sync.Map // stream -> ZMS addStreamProxy key
+
+	// lifecycle 直播流状态机（无人观看 GRACE 断流 / 起流合并锁）。可为 nil。
+	lifecycle *streamlifecycle.Service
 
 	// 事件订阅（见 events.go）：每台设备一个 PullPoint 拉取协程。
 	evMu      sync.Mutex
@@ -61,6 +65,11 @@ func NewService(
 		serverID: serverID,
 		evSubs:   map[int64]context.CancelFunc{},
 	}
+}
+
+// SetLifecycle 注入直播流状态机（无人观看 GRACE 断流 / 起流合并锁）。
+func (s *Service) SetLifecycle(lc *streamlifecycle.Service) {
+	s.lifecycle = lc
 }
 
 func (s *Service) Discover(ctx context.Context, timeoutSec int) ([]*domainonvif.DiscoveredDevice, error) {
@@ -506,7 +515,7 @@ type PlayResult struct {
 	URLs            map[string]string `json:"urls"`
 }
 
-func (s *Service) StartPlay(ctx context.Context, channelID int64, profileToken string) (*PlayResult, error) {
+func (s *Service) StartPlay(ctx context.Context, channelID int64, profileToken string) (result *PlayResult, err error) {
 	playStart := time.Now()
 	ch, err := s.channels.GetByID(ctx, channelID)
 	if err != nil {
@@ -528,6 +537,18 @@ func (s *Service) StartPlay(ctx context.Context, channelID int64, profileToken s
 		return nil, fmt.Errorf("设备或通道内码缺失")
 	}
 
+	// 起流合并 + 状态机：同一路流串行起流，并发点播不反复 AddStreamProxy 互踢。
+	if s.lifecycle != nil {
+		unlock := s.lifecycle.Lock(app, stream)
+		defer unlock()
+		s.lifecycle.BeginStart(app, stream)
+		defer func() {
+			if err != nil {
+				s.lifecycle.BeginStop(app, stream)
+			}
+		}()
+	}
+
 	prefer := device.MediaServerID
 	if prefer == "" {
 		prefer = "auto"
@@ -539,6 +560,9 @@ func (s *Service) StartPlay(ctx context.Context, channelID int64, profileToken s
 
 	if info := node.LookupStream(ctx, app, stream); isStreamReadyForPlay(info, ch.StreamChannel) {
 		applog.Infof("[onvif] 复用就绪流 stream=%s bytes=%d fps=%d 耗时=%s", stream, info.BytesSpeed, info.VideoFps, time.Since(playStart))
+		if s.lifecycle != nil {
+			s.lifecycle.MarkLive(app, stream)
+		}
 		return s.buildPlayResult(app, stream, ch, info, node), nil
 	}
 	resetStart := time.Now()
@@ -578,6 +602,9 @@ func (s *Service) StartPlay(ctx context.Context, channelID int64, profileToken s
 	mediaInfo := s.waitStreamReady(ctx, app, stream, ch.StreamChannel, node)
 	if mediaInfo != nil {
 		applog.Infof("[onvif] 就绪 stream=%s bytes=%d fps=%d 等待=%s 总耗时=%s", stream, mediaInfo.BytesSpeed, mediaInfo.VideoFps, time.Since(waitStart), time.Since(playStart))
+		if s.lifecycle != nil {
+			s.lifecycle.MarkLive(app, stream)
+		}
 	} else {
 		applog.Infof("[onvif] 地址先行返回(首帧稍后就绪) stream=%s 等待=%s 总耗时=%s", stream, time.Since(waitStart), time.Since(playStart))
 	}
@@ -713,6 +740,9 @@ func (s *Service) StopPlay(ctx context.Context, channelID int64, profileToken st
 	}
 	if stream == "" {
 		return fmt.Errorf("设备或通道内码缺失")
+	}
+	if s.lifecycle != nil {
+		s.lifecycle.BeginStop(app, stream)
 	}
 	if node, err := s.media.ResolveForStream(ctx, app, stream, "auto"); err == nil {
 		s.resetONVIFStream(ctx, vhost, app, stream, node)

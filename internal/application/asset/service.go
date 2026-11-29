@@ -11,9 +11,12 @@ import (
 	"golang.org/x/sync/singleflight"
 
 	"zero-web-server/internal/application/channeldrv"
+	"zero-web-server/internal/application/streamlifecycle"
 	domainasset "zero-web-server/internal/domain/asset"
 	domainptz "zero-web-server/internal/domain/ptz"
 	"zero-web-server/internal/dto"
+	"zero-web-server/internal/mediaurl"
+	"zero-web-server/internal/port"
 )
 
 // Projector 触发统一资产投影（由持久化层实现）。
@@ -32,7 +35,17 @@ type Service struct {
 	sessions map[string]*channeldrv.Session
 	// sf 合并同一资源/码流的并发起流：多人同时点播只发一次信令，避免在 ZMS 互相踢流。
 	sf singleflight.Group
+	// media 用于 /live/state 观测实时流（readerCount/编码/尺寸）；可为 nil。
+	media port.MediaCluster
+	// lifecycle 直播流会话状态（start 回填 state/sessionId，stop 前置 BeginStop）；可为 nil。
+	lifecycle *streamlifecycle.Service
 }
+
+// SetMedia 注入媒体集群（供 /live/state 观测）。
+func (s *Service) SetMedia(m port.MediaCluster) { s.media = m }
+
+// SetLifecycle 注入直播流会话状态机。
+func (s *Service) SetLifecycle(lc *streamlifecycle.Service) { s.lifecycle = lc }
 
 func NewService(repo domainasset.Repository, projector Projector, drivers channeldrv.Registry) *Service {
 	return &Service{
@@ -231,7 +244,62 @@ func (s *Service) StartLive(ctx context.Context, resourceID, profileID string) (
 		return nil, err
 	}
 	content, _ := v.(*dto.StreamContent)
+	if content != nil && s.lifecycle != nil {
+		app, stream := content.App, content.Stream
+		if stream == "" {
+			app, stream = mediaurl.LiveApp, s.streamOf(resourceID)
+		}
+		snap := s.lifecycle.Snapshot(app, stream)
+		content.State = snap.State
+		content.Ready = snap.Ready
+		content.SessionID = snap.SessionID
+	}
 	return content, nil
+}
+
+// streamOf 用统一资源 id 求直播流名 <设备内码>_<通道内码>；缺内码返回空。
+func (s *Service) streamOf(resourceID string) string {
+	res, err := s.repo.GetResource(resourceID)
+	if err != nil || res == nil {
+		return ""
+	}
+	dev, err := s.repo.GetDevice(res.DeviceID)
+	if err != nil || dev == nil {
+		return ""
+	}
+	return mediaurl.LiveStream(dev.InternalCode, res.InternalCode)
+}
+
+// LiveState 观测一路直播流的会话状态与实时媒体信息（供 GET /resources/:id/live/state）。
+func (s *Service) LiveState(ctx context.Context, resourceID string) (*dto.LiveState, error) {
+	res, err := s.repo.GetResource(resourceID)
+	if err != nil || res == nil {
+		return nil, fmt.Errorf("资源不存在")
+	}
+	out := &dto.LiveState{State: "IDLE"}
+	app, stream := mediaurl.LiveApp, s.streamOf(resourceID)
+	if stream == "" {
+		return out, nil
+	}
+	if s.lifecycle != nil {
+		snap := s.lifecycle.Snapshot(app, stream)
+		out.State, out.Ready, out.SessionID = snap.State, snap.Ready, snap.SessionID
+		out.ReaderCount, out.CreateStamp, out.LastError = snap.ReaderCount, snap.CreateStamp, snap.LastError
+	}
+	if s.media != nil {
+		if node, merr := s.media.ResolveForStream(ctx, app, stream, "auto"); merr == nil && node != nil {
+			if info := node.LookupStream(ctx, app, stream); info != nil {
+				out.ReaderCount = info.ReaderCount
+				out.AliveSecond = info.AliveSecond
+				out.VideoCodec, out.AudioCodec = info.VideoCodec, info.AudioCodec
+				out.Width, out.Height = info.Width, info.Height
+				if info.Video && info.BytesSpeed > 0 {
+					out.Ready = true
+				}
+			}
+		}
+	}
+	return out, nil
 }
 
 func (s *Service) startLiveOnce(ctx context.Context, resourceID, profileID string) (*dto.StreamContent, error) {
@@ -280,6 +348,12 @@ func (s *Service) StopLive(ctx context.Context, resourceID string) error {
 	res, err := s.repo.GetResource(resourceID)
 	if err != nil {
 		return fmt.Errorf("资源不存在")
+	}
+	// 主动停：先摘除会话，使随后 ZLM 的离开事件不再重复善后（避免双重 BYE）。
+	if s.lifecycle != nil {
+		if stream := s.streamOf(resourceID); stream != "" {
+			s.lifecycle.BeginStop(mediaurl.LiveApp, stream)
+		}
 	}
 	sess := s.getSession(resourceID)
 	binding, _ := s.repo.GetBindingByDevice(res.DeviceID)
