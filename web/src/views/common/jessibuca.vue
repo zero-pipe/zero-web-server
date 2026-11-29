@@ -53,7 +53,10 @@ export default {
       vod: true, // 点播
       forceNoOffscreen: false,
       localVideoUrl: this.videoUrl,
-      showBar: true
+      showBar: true,
+      // 自动重连计数：heartTimeout / loadingTimeout 触发内部重播时 +1。
+      // 这个数字只用于排障（卡顿是否来自播放器自身重连），不参与业务逻辑。
+      autoReplayCount: 0
     }
   },
   created() {
@@ -64,6 +67,7 @@ export default {
     clearTimeout(this._sizeWaitTimer)
     this._sizeWaitTimer = null
     this._pendingPlayUrl = null
+    this.stopBufferTrim()
     if (jessibucaPlayer[this._uid]) {
       jessibucaPlayer[this._uid].videoPTS = 0
       jessibucaPlayer[this._uid].destroy()
@@ -99,16 +103,28 @@ export default {
       const isFlv = this.isLiveFlvUrl(url)
       const isWsFlv = this.isWsFlvUrl(url)
       // 网页端统一屏蔽音频：不解码音轨、始终静音。音频只在 Qt 客户端播放。
+      //
+      // 直播缓冲说明（这里的踩坑值得记下来）：
+      // jessibuca 的 videoBuffer / videoBufferDelay 参数按「秒」传入，内部再 ×1000
+      // 转成毫秒（默认 1 / 1，即 1000ms）。注意构造时是先比较 videoBuffer >=
+      // heartTimeout 再换算，所以这里只能写秒，不能写 1500。
+      //
+      // 之前在 FLV 分支写 0.2，本意是「200ms 低延迟」，实际得到 200ms 缓冲窗口：
+      // 国标流到平台要经过 RTP/PS 解复用再转 FLV，帧间隔本身就有 60~70ms 抖动，
+      // 200ms 之外再加一次调度抖动，MSE 就会频繁判定落后、丢帧乃至停播重连，
+      // 表现正是「时不时卡一下、黑一下」。直播给 1.5s 缓冲、1.8s 允许延迟，
+      // 让缓冲吸收抖动；对监看场景这 1.5 秒延迟换来的是画面连续。
       const options = {
         container: this.$refs.container,
-        videoBuffer: isFlv ? 0.2 : 0,
+        videoBuffer: isFlv ? 1.5 : 0,
+        videoBufferDelay: isFlv ? 1.8 : 0,
         isResize: true,
-        // WS-FLV 走 wasm 解码；HTTP-FLV 可用 MSE（纯视频，不含音频）
+        // WS-FLV 走 wasm 解码；HTTP-FLV 走 MSE（纯视频，不含音频）
         useMSE: isFlv && !isWsFlv,
         useWCS: false,
         text: '',
         controlAutoHide: false,
-        debug: false,
+        debug: url.indexOf('jessibucaDebug=1') >= 0,
         hotKey: true,
         decoder: '/static/js/jessibuca/decoder.js',
         timeout: 15,
@@ -118,9 +134,12 @@ export default {
         forceNoOffscreen: true,
         hasAudio: false,
         isNotMute: false,
+        // 心跳：超过这个秒数没有新画面就判定卡死并自动重播。
+        // 保留 10s：配合上面 1.5s 大缓冲已能吸收抖动，过短（5s）会在关键帧间隔/
+        // 短暂抖动时误判卡死而自动重播，表现为画面“黑一下又回来”；10s 更稳。
         heartTimeout: 10,
         heartTimeoutReplay: true,
-        heartTimeoutReplayTimes: 2,
+        heartTimeoutReplayTimes: 3,
         hiddenAutoPause: false,
         isFullResize: false,
         keepScreenOn: true,
@@ -191,6 +210,53 @@ export default {
         }
         jessibuca.videoPTS = videoPTS
       })
+      // delayTimeout = 播放器自己的心跳判定（默认 heartTimeout 秒内没有渲染新帧）。
+      // 走到这里说明已经卡住了，jessibuca 会自动重播；把次数记下来便于排障。
+      jessibuca.on('delayTimeout', () => {
+        this.autoReplayCount += 1
+        console.warn('[Jessibuca] delay timeout, auto replay #' + this.autoReplayCount)
+      })
+      jessibuca.on('loadingTimeout', () => {
+        this.autoReplayCount += 1
+        console.warn('[Jessibuca] loading timeout, auto replay #' + this.autoReplayCount)
+      })
+      this.startBufferTrim(jessibuca)
+    },
+    /**
+     * MSE 直播缓冲修剪。
+     *
+     * jessibuca 自己的 MSE 路径只在 buffered.length > 1 时清缓冲，而它只挂了
+     * 一个 SourceBuffer（video/mp4），正常情况下永远只有一段，于是缓冲只增不减：
+     * 播得越久累积越多，一旦浏览器把 SourceBuffer 判满就直接停播重连——这正好
+     * 解释了「刚打开还稳，播一阵就卡」。
+     *
+     * 这里每 3 秒把「当前播放位置之前 5 秒」的部分移除，既不会削到待播数据，
+     * 又能把内存占用钉在一个常数上。只在 MSE 下生效，wasm/点播不受影响。
+     */
+    startBufferTrim(player) {
+      this.stopBufferTrim()
+      const video = player && player.player && player.player.video && player.player.video.$videoElement
+      if (!video || !video.buffered || typeof video.buffered.start !== 'function') {
+        return
+      }
+      this._bufferTrimTimer = setInterval(() => {
+        try {
+          const buf = video.buffered
+          if (!buf.length || video.currentTime < 6) return
+          const keepFrom = video.currentTime - 5
+          if (keepFrom > buf.start(0) + 0.5) {
+            video.buffered.length && player.player.mseDecoder &&
+              player.player.mseDecoder.removeBuffer &&
+              player.player.mseDecoder.removeBuffer(buf.start(0), keepFrom)
+          }
+        } catch (e) { /* 修剪失败不影响播放 */ }
+      }, 3000)
+    },
+    stopBufferTrim() {
+      if (this._bufferTrimTimer) {
+        clearInterval(this._bufferTrimTimer)
+        this._bufferTrimTimer = null
+      }
     },
     ensureAudioOn() {
       // 网页端统一屏蔽音频，此处不再尝试取消静音。
@@ -309,6 +375,7 @@ export default {
       if (jessibucaPlayer[this._uid]) {
         jessibucaPlayer[this._uid].destroy()
       }
+      this.stopBufferTrim()
       // if (document.getElementById('buttonsBox') === null && (typeof this.showButton === 'undefined' || this.showButton)) {
       //   this.$refs.container.appendChild(this.btnDom)
       // }
