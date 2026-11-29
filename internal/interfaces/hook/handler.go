@@ -148,6 +148,11 @@ func (h *Handler) onStorageStarted(c *gin.Context) {
 		h.onOK(c)
 		return
 	}
+	// 节点刚启动：其录制任务（仅存内存）已清空，但平台 active 仍标记在录。
+	// 触发一次旁路录制重建，否则该节点上的通道重启后不会续录。
+	if h.recordPlan != nil {
+		h.recordPlan.ReconcileStorageNode(nodeID)
+	}
 	c.JSON(200, gin.H{"code": 0, "msg": "success", "storageNodeId": nodeID})
 }
 

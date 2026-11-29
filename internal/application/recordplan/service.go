@@ -224,6 +224,37 @@ func (s *Service) startSidecarRecording(ch domainrecordplan.ChannelRecord, app, 
 	applog.Infof("[record-plan] sidecar recording start channel=%d proto=%s node=%s channel_key=%s", ch.ID, ch.Protocol, node.NodeID, stream)
 }
 
+// ReconcileStorageNode 在某存储节点（zstorage）重启后，重建该节点上的旁路录制。
+//
+// 背景：zstorage 的录制任务只存进程内存，重启即清空；而平台侧的 active/meta 仍认为
+// 这些通道“在录”，导致 tick 巡检直接跳过，于是重启后不再续录。
+// 做法：清掉该节点上陈旧的旁路 active/meta 标记（旧任务已随进程消失，无需也不是不能
+// record/stop；也不主动停 ZMS 出流——startSidecarRecording 会复用仍在推的流），随后触发
+// 一次巡检，按当前录制计划窗口重新下发 record/start。
+func (s *Service) ReconcileStorageNode(nodeID string) {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		return
+	}
+	var ids []int
+	s.meta.Range(func(k, v any) bool {
+		m, ok := v.(activeMeta)
+		if ok && m.Sidecar && m.StorageID == nodeID {
+			ids = append(ids, k.(int))
+		}
+		return true
+	})
+	if len(ids) == 0 {
+		return
+	}
+	for _, id := range ids {
+		s.active.Delete(id)
+		s.meta.Delete(id)
+	}
+	applog.Infof("[record-plan] 存储节点 %s 重启，重建旁路录制 %d 路", nodeID, len(ids))
+	go s.tick()
+}
+
 func (s *Service) stopRecord(channelID int) {
 	v, ok := s.meta.Load(channelID)
 	s.active.Delete(channelID)
