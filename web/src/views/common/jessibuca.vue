@@ -64,9 +64,12 @@ export default {
   },
   mounted() {},
   destroyed() {
+    this._isDestroyed = true
     clearTimeout(this._sizeWaitTimer)
     this._sizeWaitTimer = null
     this._pendingPlayUrl = null
+    this.clearFirstFrameWatchdog()
+    this.stopStallWatchdog()
     this.stopBufferTrim()
     if (jessibucaPlayer[this._uid]) {
       jessibucaPlayer[this._uid].videoPTS = 0
@@ -104,20 +107,13 @@ export default {
       const isWsFlv = this.isWsFlvUrl(url)
       // 网页端统一屏蔽音频：不解码音轨、始终静音。音频只在 Qt 客户端播放。
       //
-      // 直播缓冲说明（这里的踩坑值得记下来）：
-      // jessibuca 的 videoBuffer / videoBufferDelay 参数按「秒」传入，内部再 ×1000
-      // 转成毫秒（默认 1 / 1，即 1000ms）。注意构造时是先比较 videoBuffer >=
-      // heartTimeout 再换算，所以这里只能写秒，不能写 1500。
-      //
-      // 之前在 FLV 分支写 0.2，本意是「200ms 低延迟」，实际得到 200ms 缓冲窗口：
-      // 国标流到平台要经过 RTP/PS 解复用再转 FLV，帧间隔本身就有 60~70ms 抖动，
-      // 200ms 之外再加一次调度抖动，MSE 就会频繁判定落后、丢帧乃至停播重连，
-      // 表现正是「时不时卡一下、黑一下」。直播给 1.5s 缓冲、1.8s 允许延迟，
-      // 让缓冲吸收抖动；对监看场景这 1.5 秒延迟换来的是画面连续。
+      // 缓冲参数：回退到基线 0.2s（毫秒换算后 200ms）。
+      // 之前有人改成 1.5s + 新增 videoBufferDelay 1.8s，结果播放器连 HTTP 流都不发
+      // （ZLM readerCount 恒 0、12s 看门狗超时、黑屏）——疑似这两参数导致 MSE 初始化失败。
+      // 先回到能用的小缓冲基线，确认恢复后如需抗抖动再单独灰度验证。
       const options = {
         container: this.$refs.container,
-        videoBuffer: isFlv ? 1.5 : 0,
-        videoBufferDelay: isFlv ? 1.8 : 0,
+        videoBuffer: isFlv ? 0.2 : 0,
         isResize: true,
         // WS-FLV 走 wasm 解码；HTTP-FLV 走 MSE（纯视频，不含音频）
         useMSE: isFlv && !isWsFlv,
@@ -169,6 +165,10 @@ export default {
         this.$emit('playStatusChange', false)
       })
       jessibuca.on('play', () => {
+        // 真正出画：清掉"首帧看门狗"并重置自愈计数（说明这次起播是成功的）
+        this.clearFirstFrameWatchdog()
+        this._healCount = 0
+        this._lastFrameAt = Date.now()
         this.playing = true
         this.loaded = true
         this.quieting = jessibuca.quieting
@@ -204,6 +204,7 @@ export default {
       jessibuca.on('delayTimeout', () => {})
       jessibuca.on('playToRenderTimes', () => {})
       jessibuca.on('timeUpdate', (videoPTS) => {
+        this._lastFrameAt = Date.now()
         if (jessibuca.videoPTS) {
           this.playerTime += (videoPTS - jessibuca.videoPTS)
           this.$emit('playTimeChange', this.playerTime)
@@ -221,6 +222,7 @@ export default {
         console.warn('[Jessibuca] loading timeout, auto replay #' + this.autoReplayCount)
       })
       this.startBufferTrim(jessibuca)
+      this.startStallWatchdog()
     },
     /**
      * MSE 直播缓冲修剪。
@@ -257,6 +259,74 @@ export default {
         clearInterval(this._bufferTrimTimer)
         this._bufferTrimTimer = null
       }
+    },
+    /* ---------------- 起播自愈看门狗 ----------------
+     * 背景：GB28181 推流起流偏慢，jessibuca 在 play() 的那一刻只发起一次拉流；
+     * 若这次连接恰好连到"尚未出帧/正在启动"的流，或首发连接失败，它不会自动
+     * 重试——后续流恢复正常也不渲染，必须手动点刷新（=再 play 一次）才出画。
+     * 这里补两只看门狗，把"手动刷新"变成自动：
+     *   1) 首帧看门狗：起播后 FIRST_FRAME_MS 内没收到 play（没出画）→ 硬重连。
+     *   2) 卡死看门狗：已在播但 STALL_MS 内没有任何新帧（timeUpdate）→ 硬重连。
+     * 硬重连 = 销毁旧实例 + 用同一地址重新 play（等价于用户刷新），带次数上限与退避。
+     */
+    startFirstFrameWatchdog() {
+      this.clearFirstFrameWatchdog()
+      this._firstFrameTimer = setTimeout(() => {
+        this._firstFrameTimer = null
+        if (this.playing) return // 已出画，交给卡死看门狗
+        this.healReconnect('first-frame-timeout')
+      }, 8000)
+    },
+    clearFirstFrameWatchdog() {
+      if (this._firstFrameTimer) {
+        clearTimeout(this._firstFrameTimer)
+        this._firstFrameTimer = null
+      }
+    },
+    startStallWatchdog() {
+      this.stopStallWatchdog()
+      this._stallTimer = setInterval(() => {
+        if (!this.playing) return
+        const last = this._lastFrameAt || 0
+        if (last && Date.now() - last > 15000) {
+          this.healReconnect('stall')
+        }
+      }, 4000)
+    },
+    stopStallWatchdog() {
+      if (this._stallTimer) {
+        clearInterval(this._stallTimer)
+        this._stallTimer = null
+      }
+    },
+    healReconnect(reason) {
+      const url = this._healUrl || this.localVideoUrl
+      if (!url) return
+      this._healCount = (this._healCount || 0) + 1
+      const MAX_HEAL = 6
+      if (this._healCount > MAX_HEAL) {
+        console.warn('[Jessibuca] 自愈重连达上限(' + MAX_HEAL + ')，放弃：' + reason)
+        return
+      }
+      // 前几次快速重连（吸收起流慢的瞬态），后面逐步退避避免狂拉
+      const delay = this._healCount <= 3 ? 400 : 1500
+      console.warn('[Jessibuca] 起播失败(' + reason + ')，自动重连 #' + this._healCount + '，' + delay + 'ms 后重试')
+      this.clearFirstFrameWatchdog()
+      this.playing = false
+      try {
+        if (jessibucaPlayer[this._uid]) {
+          jessibucaPlayer[this._uid].destroy()
+        }
+      } catch (e) { /* ignore */ }
+      jessibucaPlayer[this._uid] = null
+      const myToken = this._playToken || 0
+      setTimeout(() => {
+        // 期间如果组件已销毁 / 用户已停止/暂停(token 变) / 切了别的地址，就别再重连
+        if (this._isDestroyed) return
+        if (myToken !== (this._playToken || 0)) return
+        if ((this._healUrl || this.localVideoUrl) !== url) return
+        this.play(url)
+      }, delay)
     },
     ensureAudioOn() {
       // 网页端统一屏蔽音频，此处不再尝试取消静音。
@@ -296,6 +366,12 @@ export default {
       if (this.playing) {
         this.stop()
       }
+      // 记录本次要起播的地址；地址变了就重置自愈计数（新一轮起播重新计数）
+      this._healUrl = url
+      if (this._lastPlayUrl !== url) {
+        this._healCount = 0
+        this._lastPlayUrl = url
+      }
       this.localVideoUrl = url
       const isFlv = this.isLiveFlvUrl(url)
       const existing = jessibucaPlayer[this._uid]
@@ -317,6 +393,10 @@ export default {
         if (!p) return
         started = true
         const ret = p.play(url)
+        // 起播后启动"首帧看门狗"：GB 推流慢或首发连接偶发失败时，jessibuca 只会连
+        // 这一次、错过就黑屏不再重试（用户手动刷新=再 play 一次才好）。这里若在
+        // FIRST_FRAME_MS 内没收到 play 事件（=没出画），自动硬重连，替用户"刷新"。
+        this.startFirstFrameWatchdog()
         // 布局稳定后再 resize，避免首帧画布尺寸为 0
         this.$nextTick(() => {
           try {
@@ -341,14 +421,19 @@ export default {
       }
     },
     pause: function() {
+      this._playToken = (this._playToken || 0) + 1
       if (jessibucaPlayer[this._uid]) {
         jessibucaPlayer[this._uid].pause()
       }
+      this.clearFirstFrameWatchdog()
       this.playing = false
       this.err = ''
       this.performance = ''
     },
     stop: function() {
+      // 主动停止：取消自愈看门狗（token 自增让待触发的重连失效），避免用户已停看却又被自动拉起
+      this._playToken = (this._playToken || 0) + 1
+      this.clearFirstFrameWatchdog()
       if (jessibucaPlayer[this._uid]) {
         jessibucaPlayer[this._uid].pause()
         jessibucaPlayer[this._uid].clearView()
@@ -372,6 +457,8 @@ export default {
       this.ensureAudioOn()
     },
     destroy: function() {
+      this.clearFirstFrameWatchdog()
+      this.stopStallWatchdog()
       if (jessibucaPlayer[this._uid]) {
         jessibucaPlayer[this._uid].destroy()
       }
