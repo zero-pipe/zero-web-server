@@ -72,11 +72,16 @@ func (s *Service) OnRecordMp4(param RecordHookParam) error {
 
 func normalizeRecordTimes(startSecOrMs int64, timeLenSecOrMs float64) (startMs int64, timeLenMs float64) {
 	startMs = startSecOrMs
-	if startMs > 0 && startMs < 1_000_000_000_000 {
+	startInSeconds := startMs > 0 && startMs < 1_000_000_000_000
+	if startInSeconds {
 		startMs *= 1000
 	}
 	timeLenMs = timeLenSecOrMs
-	if timeLenMs > 0 && timeLenMs < 100_000 {
+	// 单位跟着 startTime 走：老记录 start 是秒、timeLen 也是秒，需要 ×1000；
+	// zstorage 的 start 是 epoch 毫秒（>=1e12），timeLen 本来就是毫秒，绝不能
+	// 再对 <100s 的毫秒时长 ×1000——否则 20~30 秒的短分段会显示成几小时、且回放
+	// 区间被撑成小时级导致「查不到/放不了」。
+	if startInSeconds && timeLenMs > 0 && timeLenMs < 100_000 {
 		timeLenMs *= 1000
 	}
 	return startMs, timeLenMs

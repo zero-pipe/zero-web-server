@@ -77,11 +77,16 @@ func (s *Service) Stop() { close(s.stopCh) }
 func (s *Service) loop() {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
+	// 旁路 plugin 续流看护：SDK 推流非常驻，断了就重建，保证 zstorage 有源可拉。
+	ensureTicker := time.NewTicker(15 * time.Second)
+	defer ensureTicker.Stop()
 	s.tick()
 	for {
 		select {
 		case <-ticker.C:
 			s.tick()
+		case <-ensureTicker.C:
+			s.ensureActivePluginSources()
 		case <-s.stopCh:
 			return
 		}
@@ -262,6 +267,29 @@ func (s *Service) startPluginLive(ctx context.Context, ch domainrecordplan.Chann
 		return "", res.ID, fmt.Errorf("插件未返回 RTSP 地址")
 	}
 	return content.Rtsp, res.ID, nil
+}
+
+// ensureActivePluginSources 看护正在录的 plugin 通道：asset 侧 StartLive 幂等——流健康则直接复用、
+// 不重复推；流断了则重建 SDK 推流，让 zstorage 尽快重新拉到。每 15s 一轮。
+func (s *Service) ensureActivePluginSources() {
+	if s.asset == nil {
+		return
+	}
+	s.meta.Range(func(k, v any) bool {
+		m, ok := v.(activeMeta)
+		if !ok || !m.Sidecar || m.StartKind != "plugin" || m.ResourceID == "" {
+			return true
+		}
+		chID := k.(int)
+		go func(resID string, id int) {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			if _, err := s.asset.StartLive(ctx, resID, ""); err != nil {
+				applog.Warnf("[record-plan] 旁路 plugin 续流失败 channel=%d res=%s: %v", id, resID, err)
+			}
+		}(m.ResourceID, chID)
+		return true
+	})
 }
 
 // stopSidecarSource 停止侧路录制所依赖的源：gb→StopPlay，plugin→StopLive；onvif 直连无需停。
