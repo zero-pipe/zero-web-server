@@ -305,6 +305,165 @@ int hik_capture_jpeg(long user_id, long channel, int quality, char *buf, int buf
 #define ZWS_PS_ACC_INIT   (256 * 1024)
 #define ZWS_RP_MAX        64          /* 最大并发取流路数 */
 
+/* ==========================================================================
+ * PS PES 时间戳重定时（把设备/SDK 送的乱 PTS 抹平后再推给 ZMS）
+ *
+ * 背景：海康 SDK 经私有协议吐出的 PS，其 PES PTS 会周期性（~10s）出现
+ * 300~800ms 的瞬时尖峰；ZMS 收流忽略 RTP 时间戳、直接用 PS 的 PES PTS，
+ * 于是实时预览/下游录制都跟着“一顿一跳”。这里在发 RTP 前把 PES PTS/DTS
+ * 重新定时：自适应帧间隔，超出 2*nom 的尖峰只前进 2*nom，其余记欠账随后
+ * 每帧多走半帧补回——长期平均=源端平均（不漂移），局部把尖峰摊平。
+ * 音视频各用一个时钟，保持各自相对关系；平稳流的增量原样通过。
+ * ========================================================================== */
+#define ZWS_TS_MASK (INT64_C(1) << 33)
+#define ZWS_TS_MASKV (ZWS_TS_MASK - 1)
+#define ZWS_NOM_MIN (INT64_C(10) * 90)  /* 10ms@90k */
+#define ZWS_NOM_MAX (INT64_C(250) * 90) /* 250ms@90k */
+
+typedef struct zws_pts_clock {
+    int inited;
+    int64_t last_raw;
+    int64_t out;
+    int64_t nom;
+    int64_t debt;
+} zws_pts_clock;
+
+static int g_retime = 1; /* HIK_RETIME_PS=0 可关闭（回滚） */
+
+static int64_t zws_wrap33(int64_t a, int64_t b)
+{
+    int64_t d = (a - b) & ZWS_TS_MASKV;
+
+    if (d >= (INT64_C(1) << 32)) {
+        d -= ZWS_TS_MASK;
+    }
+    return d;
+}
+
+static int64_t zws_clamp64(int64_t v, int64_t lo, int64_t hi)
+{
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+/* 输入本帧原始（33 位）时间基准，返回重定时后的 64 位输出基准（写入前再 mask）。 */
+static int64_t zws_clock_step(zws_pts_clock *k, int64_t raw)
+{
+    int64_t delta, step;
+
+    if (!k->inited) {
+        k->inited = 1;
+        k->out = raw;
+        k->last_raw = raw;
+        k->nom = 0;
+        k->debt = 0;
+        return k->out;
+    }
+    delta = zws_wrap33(raw, k->last_raw);
+    if (delta <= 0) {
+        /* PTS 倒退/归零：按一帧前进，丢弃欠账，保持单调 */
+        step = k->nom > 0 ? k->nom : 3600;
+        k->debt = 0;
+    } else if (k->nom <= 0) {
+        k->nom = zws_clamp64(delta, ZWS_NOM_MIN, ZWS_NOM_MAX);
+        step = delta;
+    } else {
+        int64_t maxstep = k->nom * 2;
+
+        if (maxstep < ZWS_NOM_MIN * 2) {
+            maxstep = ZWS_NOM_MIN * 2;
+        }
+        if (delta <= maxstep) {
+            step = delta;
+            k->nom = zws_clamp64((k->nom * 7 + delta) / 8, ZWS_NOM_MIN, ZWS_NOM_MAX);
+        } else {
+            step = maxstep;
+            k->debt += delta - maxstep;
+        }
+        if (k->debt > 0) {
+            int64_t rel = k->nom / 2;
+
+            if (rel < 1) rel = 1;
+            if (rel > k->debt) rel = k->debt;
+            step += rel;
+            k->debt -= rel;
+        }
+    }
+    k->out += step;
+    k->last_raw = raw;
+    return k->out;
+}
+
+static int64_t zws_read_ts(const uint8_t *p)
+{
+    return ((int64_t)((p[0] >> 1) & 0x07) << 30) | ((int64_t)p[1] << 22) |
+           ((int64_t)((p[2] >> 1) & 0x7f) << 15) | ((int64_t)p[3] << 7) |
+           ((int64_t)(p[4] >> 1) & 0x7f);
+}
+
+static void zws_write_ts(uint8_t *p, int64_t v, int prefix)
+{
+    v &= ZWS_TS_MASKV;
+    p[0] = (uint8_t)((prefix << 4) | (((v >> 30) & 0x07) << 1) | 0x01);
+    p[1] = (uint8_t)((v >> 22) & 0xff);
+    p[2] = (uint8_t)((((v >> 15) & 0x7f) << 1) | 0x01);
+    p[3] = (uint8_t)((v >> 7) & 0xff);
+    p[4] = (uint8_t)(((v & 0x7f) << 1) | 0x01);
+}
+
+/* 就地重写一段完整 PS pack 内所有 PES 的 PTS/DTS。 */
+static void zws_retime_ps(zws_pts_clock *vclk, zws_pts_clock *aclk, uint8_t *ps, size_t len)
+{
+    size_t i = 0;
+
+    while (i + 9 <= len) {
+        uint8_t sid;
+        size_t b;
+
+        if (!(ps[i] == 0x00 && ps[i + 1] == 0x00 && ps[i + 2] == 0x01)) {
+            i++;
+            continue;
+        }
+        sid = ps[i + 3];
+        b = i + 4; /* PES: [len_hi len_lo][flags][flags2][hlen][PTS(5)][DTS(5)] */
+        if ((sid >= 0xE0 && sid <= 0xEF) || (sid >= 0xC0 && sid <= 0xDF)) {
+            uint8_t b6 = ps[b + 2];
+            uint8_t b7 = ps[b + 3];
+            int64_t plen = ((int64_t)ps[b] << 8) | ps[b + 1];
+
+            if ((b6 & 0xC0) == 0x80) { /* MPEG-2 PES */
+                int pdf = (b7 >> 6) & 0x03;
+                size_t p = i + 9;
+
+                if (pdf == 0x02 && p + 5 <= len) {
+                    int64_t orig = zws_read_ts(ps + p);
+                    zws_pts_clock *k = (sid >= 0xC0) ? aclk : vclk;
+                    int64_t nb = zws_clock_step(k, orig);
+
+                    zws_write_ts(ps + p, nb, 0x2);
+                } else if (pdf == 0x03 && p + 10 <= len) {
+                    int64_t orig_pts = zws_read_ts(ps + p);
+                    int64_t orig_dts = zws_read_ts(ps + p + 5);
+                    int64_t off = zws_wrap33(orig_pts, orig_dts);
+                    zws_pts_clock *k = (sid >= 0xC0) ? aclk : vclk;
+                    int64_t nb = zws_clock_step(k, orig_dts); /* 以 DTS 走时钟 */
+
+                    zws_write_ts(ps + p, nb + off, 0x3); /* PTS 前缀 0011 */
+                    zws_write_ts(ps + p + 5, nb, 0x1);   /* DTS 前缀 0001 */
+                }
+            }
+            if (plen > 0) {
+                i = b + 2 + (size_t)plen;
+                continue;
+            }
+            i = b + 3 + ps[b + 4];
+            continue;
+        }
+        i++;
+    }
+}
+
 #if defined(_WIN32)
 #define ZWS_CLOSE_SOCK(s) closesocket(s)
 #else
@@ -323,6 +482,8 @@ typedef struct zws_realplay_ctx {
     size_t acc_cap;
     volatile int stopped;
     int logged_first;  /* 首次收到码流时打印一次诊断信息 */
+    zws_pts_clock vclk; /* 视频 PTS 重定时时钟 */
+    zws_pts_clock aclk; /* 音频 PTS 重定时时钟 */
 } zws_realplay_ctx;
 
 static zws_realplay_ctx *g_rp[ZWS_RP_MAX];
@@ -418,6 +579,9 @@ static void zws_ps_feed(zws_realplay_ctx *c, const uint8_t *data, size_t len) {
     for (;;) {
         next = zws_find_ps_pack(c->acc, c->acc_len, start + 4);
         if (next < 0) break;
+        if (g_retime) {
+            zws_retime_ps(&c->vclk, &c->aclk, c->acc + start, (size_t)next - start);
+        }
         zws_send_rtp_frame(c, c->acc + start, (size_t)next - start);
         start = (size_t)next;
     }
@@ -461,6 +625,16 @@ long long hik_realplay_push_start(long user_id, int channel, int stream_type, in
     LONG h;
 
     (void)mode; /* 目前只支持 UDP 推送（对应 ZMS tcp_mode=0） */
+
+    {
+        /* HIK_RETIME_PS=0 可关闭 PES 时间戳重定时（回滚用），默认开启。 */
+        const char *e = getenv("HIK_RETIME_PS");
+        if (e && e[0] == '0') {
+            g_retime = 0;
+        }
+        fprintf(stderr, "[hik-rtp] push start ch=%d dst=%s:%u retime=%d\n", channel,
+                dst_ip ? dst_ip : "", (unsigned)dst_port, g_retime);
+    }
 
     if (!dst_ip || !dst_ip[0] || dst_port == 0) return -1;
     for (i = 0; i < ZWS_RP_MAX; i++) {
