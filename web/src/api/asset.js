@@ -73,6 +73,10 @@ export function resourceCommand(id, cmd, params) {
 export function resourceCloudSegments(id, { start, end } = {}) {
   return request({ url: `/api/v1/resources/${id}/playback/cloud/segments`, method: 'get', params: { start, end } })
 }
+// 事件回放：取覆盖 at(ms) 时刻的 zstorage 直读 FLV 片段（flv/wsFlv + 相对起止）
+export function resourceCloudClip(id, { at, pad } = {}) {
+  return request({ url: `/api/v1/resources/${id}/playback/cloud/clip`, method: 'get', params: { at, pad } })
+}
 export function resourceCloudStart(id, { recordId, startTime } = {}) {
   return request({ url: `/api/v1/resources/${id}/playback/cloud/start`, method: 'get', params: { recordId, startTime } })
 }

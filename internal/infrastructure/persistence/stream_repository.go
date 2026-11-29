@@ -640,8 +640,21 @@ func (r *RecordPlanRepository) ChannelList(page, count int, planID int, query st
 	return out, total, nil
 }
 
-func (r *RecordPlanRepository) CountChannels(planID int) int64 {
-	var n int64
+// StorageNodeByChannelID 通道所属录像计划的存储节点 id（空=未配置中心存储）。
+// 与 ChannelList 同口径：zws_channel_ext.record_plan_id → zws_record_plan.storage_node_id。
+func (r *RecordPlanRepository) StorageNodeByChannelID(channelID int) (string, error) {
+	var nodeID string
+	err := r.db.Table("zws_channel c").
+		Select("COALESCE(rp.storage_node_id,'')").
+		Joins("LEFT JOIN zws_channel_ext e ON e.channel_id = c.id").
+		Joins("LEFT JOIN zws_record_plan rp ON rp.id = e.record_plan_id").
+		Where("c.id = ?", channelID).
+		Limit(1).
+		Scan(&nodeID).Error
+	return nodeID, err
+}
+
+func (r *RecordPlanRepository) CountChannels(planID int) int64 {	var n int64
 	_ = r.db.Model(&model.ChannelExt{}).Where("record_plan_id = ?", planID).Count(&n)
 	return n
 }

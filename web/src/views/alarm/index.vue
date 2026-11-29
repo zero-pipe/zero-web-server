@@ -182,6 +182,7 @@
 import playerTabs from '../common/playerTabs.vue'
 import { setAlarmStatus } from '@/api/alarm'
 import { startPlayback, stopPlayback } from '@/api/playback'
+import { resourceCloudClip } from '@/api/asset'
 
 const ALARM_TYPE_OPTIONS = [
   { value: 'VideoLoss', label: '视频丢失报警' },
@@ -333,19 +334,64 @@ export default {
         this.$message({ showClose: true, message: '该报警无关联通道，无法回放', type: 'warning' })
         return
       }
-      if (row.playback && row.playback.supported === false) {
-        this.$message({ showClose: true, message: row.playback.reason || '该通道暂不支持回放', type: 'warning' })
-        return
-      }
+      const pb = row.playback || {}
       this.playbackTitle = `录像回放 - ${row.channelName || row.channelDeviceId} (${this.formatTime(row.alarmTime)})`
       this.playbackDialogVisible = true
       this.playbackLoading = true
       this.playbackError = null
       this.playbackStreamInfo = null
       this.playbackVideoUrl = null
+      this._playbackIsDevice = false
       // channelLegacyId = 通道表 id = 通道 resourceId，直接作为统一资源口径的路径主键。
-      this.currentPlaybackChannelId = (row.playback && row.playback.channelLegacyId) || row.channelId
+      this.currentPlaybackChannelId = pb.channelLegacyId || row.channelId
 
+      const atMs = Number(row.alarmTime)
+      if (!atMs) {
+        this.playbackLoading = false
+        this.playbackError = '报警时间无效，无法定位录像'
+        return
+      }
+
+      // 存储路径决策：中心存储(zstorage) → 设备存储(SDK/协议) → 能力不支持。
+      // 1) 通道配置了中心存储：直接读 zstorage FLV 片段（事件时刻 T 前后 10 秒）。
+      if (pb.cloudStorage === true) {
+        resourceCloudClip(this.currentPlaybackChannelId, { at: atMs, pad: 10000 })
+          .then(res => {
+            const clip = (res && res.data) || null
+            if (clip && clip.available && clip.flv) {
+              this.playClipStream({ flv: clip.flv, ws_flv: clip.wsFlv || '' })
+              return
+            }
+            this.playbackLoading = false
+            this.playbackError = (clip && clip.reason) || '该时段无云端录像'
+          })
+          .catch(() => {
+            this.playbackLoading = false
+            this.playbackError = '中心存储回放请求失败'
+          })
+        return
+      }
+      // 2) 未配置中心存储：走设备存储（当前仅 GB28181 协议已实现回放）。
+      if (pb.supported === true) {
+        this.fallbackDevicePlayback(row)
+        return
+      }
+      // 3) 都没有：能力不支持，明确提示。
+      this.playbackLoading = false
+      this.playbackError = `该通道未配置中心存储，且设备存储回放能力不支持（${pb.protocol || '未知协议'}）`
+    },
+    /** 播放直读 FLV 片段（无需会话，关闭即停）。 */
+    playClipStream(streamInfo) {
+      this.playbackStreamInfo = streamInfo
+      this.playbackLoading = false
+      this.$nextTick(() => {
+        if (this.$refs.playbackPlayer) {
+          this.$refs.playbackPlayer.setStreamInfo(streamInfo)
+        }
+      })
+    },
+    /** 回退：设备/平台回放（需 stopPlayback 释放）。 */
+    fallbackDevicePlayback(row) {
       // 优先使用后端推导的回放窗口，否则报警时间前后 10 秒。
       const startTime = row.playback && row.playback.startAt
         ? formatDatetime(row.playback.startAt)
@@ -359,6 +405,12 @@ export default {
         endTime: endTime
       }).then(res => {
         const data = (res && res.data) || null
+        if (!data) {
+          this.playbackLoading = false
+          this.playbackError = '该时段无录像'
+          return
+        }
+        this._playbackIsDevice = true
         this.playbackStreamInfo = data
         this.playbackLoading = false
         this.$nextTick(() => {
@@ -376,7 +428,8 @@ export default {
       if (this.$refs.playbackPlayer) {
         this.$refs.playbackPlayer.stop()
       }
-      if (this.playbackStreamInfo && this.currentPlaybackChannelId) {
+      // 仅设备回放会话需要显式 stop；直读 FLV 片段随播放器关闭即断。
+      if (this._playbackIsDevice && this.currentPlaybackChannelId) {
         stopPlayback(this.currentPlaybackChannelId).catch(err => {
           console.log(err)
         })
@@ -385,6 +438,7 @@ export default {
       this.playbackStreamInfo = null
       this.playbackError = null
       this.currentPlaybackChannelId = null
+      this._playbackIsDevice = false
     },
     deleteSingle(row) {
       this.$confirm('确定删除该报警记录?', '提示', {

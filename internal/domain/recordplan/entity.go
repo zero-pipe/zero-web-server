@@ -80,4 +80,6 @@ type Repository interface {
 	UnlinkChannelsByDevice(deviceDbIDs []int) error
 	ChannelList(page, count int, planID int, query string, hasLink *bool, online, channelType string) ([]ChannelRecord, int64, error)
 	QueryRecordingChannels(weekDay, minuteIndex int) ([]ChannelRecord, error)
+	// StorageNodeByChannelID 返回通道所属录像计划配置的存储节点 id（空=未配置中心存储）。
+	StorageNodeByChannelID(channelID int) (string, error)
 }

@@ -211,3 +211,16 @@ func (h *CloudRecordHandler) ResourceCloudSegments(c *gin.Context) {
 	}
 	response.OK(c, segs)
 }
+
+// ResourceCloudClip 统一族：按资源 id + 事件时刻 at(ms) 取覆盖该时刻的直读 FLV 片段 URL。
+func (h *CloudRecordHandler) ResourceCloudClip(c *gin.Context) {
+	channelID, _ := strconv.Atoi(c.Param("id"))
+	atMs := parseTimeQueryMs(c.Query("at"))
+	padMs, _ := strconv.ParseInt(c.Query("pad"), 10, 64)
+	clip, err := h.svc.ClipByChannelID(channelID, atMs, padMs)
+	if err != nil {
+		response.FromError(c, err)
+		return
+	}
+	response.OK(c, clip)
+}

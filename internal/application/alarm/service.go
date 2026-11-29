@@ -11,6 +11,7 @@ import (
 	domainchannel "zero-web-server/internal/domain/channel"
 	domaindevice "zero-web-server/internal/domain/device"
 	domainevent "zero-web-server/internal/domain/event"
+	domainrecordplan "zero-web-server/internal/domain/recordplan"
 	"zero-web-server/internal/domain/shared"
 	"zero-web-server/internal/eventtype"
 	"zero-web-server/internal/gbsip"
@@ -22,11 +23,22 @@ type Service struct {
 	devices  domaindevice.Repository
 	events   domainevent.Repository
 	assets   domainasset.Repository
+	plans    domainrecordplan.Repository
 }
 
 func NewService(alarms domainalarm.Repository, channels domainchannel.Repository,
-	devices domaindevice.Repository, events domainevent.Repository, assets domainasset.Repository) *Service {
-	return &Service{alarms: alarms, channels: channels, devices: devices, events: events, assets: assets}
+	devices domaindevice.Repository, events domainevent.Repository, assets domainasset.Repository,
+	plans domainrecordplan.Repository) *Service {
+	return &Service{alarms: alarms, channels: channels, devices: devices, events: events, assets: assets, plans: plans}
+}
+
+// cloudStorageOf 通道是否配置了中心存储（关联录像计划的存储节点非空）。
+func (s *Service) cloudStorageOf(channelID int) bool {
+	if s.plans == nil || channelID <= 0 {
+		return false
+	}
+	nodeID, err := s.plans.StorageNodeByChannelID(channelID)
+	return err == nil && nodeID != ""
 }
 
 func (s *Service) HandleNotify(deviceID, channelGBID string, n *gbsip.AlarmNotify) error {
@@ -140,6 +152,7 @@ func (s *Service) enrich(a *domainalarm.Alarm) {
 				"supported":       supported,
 				"protocol":        protocol,
 				"channelLegacyId": res.ProtocolChannelID,
+				"cloudStorage":    s.cloudStorageOf(res.ProtocolChannelID),
 				"startAt":         a.AlarmTime - 10_000,
 				"endAt":           a.AlarmTime + 10_000,
 				"reason":          map[bool]string{true: "", false: protocol + " 回放尚未接入"}[supported],
@@ -165,6 +178,7 @@ func (s *Service) enrich(a *domainalarm.Alarm) {
 		"supported":       ch.DataType == shared.ChannelDataTypeGB28181,
 		"protocol":        map[bool]string{true: "gb28181", false: "other"}[ch.DataType == shared.ChannelDataTypeGB28181],
 		"channelLegacyId": a.ChannelID,
+		"cloudStorage":    s.cloudStorageOf(a.ChannelID),
 		"startAt":         a.AlarmTime - 10_000,
 		"endAt":           a.AlarmTime + 10_000,
 	}

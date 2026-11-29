@@ -533,3 +533,116 @@ func (s *Service) StopByRecord(recordID int) error {
 	_, _ = storagekit.NewClient(node.IP, node.HTTPPort, node.Secret).PlaybackStop(ctx, app, stream)
 	return nil
 }
+
+// ClipView 报警/事件回放：zstorage 直读 FLV 片段（以事件时刻 T 前后裁剪）。
+// 前端拿到 flv/wsFlv 直接用 jessibuca 播放，无需起 RTSP 回放会话。
+type ClipView struct {
+	Available    bool   `json:"available"`
+	Reason       string `json:"reason,omitempty"`
+	Flv          string `json:"flv,omitempty"`
+	WsFlv        string `json:"wsFlv,omitempty"`
+	Stream       string `json:"stream,omitempty"`
+	SlotID       int64  `json:"slotId,omitempty"`
+	SegmentStart int64  `json:"segmentStart,omitempty"` // 绝对 ms
+	SegmentEnd   int64  `json:"segmentEnd,omitempty"`   // 绝对 ms
+	AtMs         int64  `json:"atMs"`
+	RelStartMs   int64  `json:"relStartMs"` // 相对槽位起点
+	RelEndMs     int64  `json:"relEndMs"`
+}
+
+// ClipByChannelID 计算覆盖时刻 atMs 的 zstorage 直读 FLV 片段 URL：
+//   http://<node>/playback/<stream>_<slot>.flv?start=<relStart>&end=<relEnd>
+// padMs 为事件前后各取的毫秒（缺省 10s），自动裁剪到槽位边界内。
+func (s *Service) ClipByChannelID(channelID int, atMs, padMs int64) (*ClipView, error) {
+	if s.channelStream == nil {
+		return nil, fmt.Errorf("未配置通道解析器")
+	}
+	stream, ok := s.channelStream(channelID)
+	if !ok || stream == "" {
+		return nil, fmt.Errorf("通道不存在或无内码")
+	}
+	if atMs <= 0 {
+		return nil, fmt.Errorf("缺少事件时间(at)")
+	}
+	if padMs <= 0 {
+		padMs = 10000
+	}
+	rows, err := s.repo.ListSegments(stream, atMs-padMs, atMs+padMs)
+	if err != nil {
+		return nil, err
+	}
+	var pick *domaincloudrecord.Record
+	for i := range rows {
+		if rows[i].StartTime <= atMs && atMs <= rows[i].EndTime {
+			pick = &rows[i]
+			break
+		}
+	}
+	if pick == nil && len(rows) > 0 {
+		best := int64(1) << 62
+		for i := range rows {
+			if d := absInt64(rows[i].StartTime - atMs); d < best {
+				best = d
+				pick = &rows[i]
+			}
+		}
+	}
+	if pick == nil {
+		return &ClipView{Available: false, Reason: "该时段无云端录像", AtMs: atMs}, nil
+	}
+	normalizeCloudRecord(pick)
+	if pick.SlotID <= 0 || pick.StorageNodeID == "" {
+		return &ClipView{Available: false, Reason: "该片段非槽位录像，暂不支持直读回放", AtMs: atMs}, nil
+	}
+	if s.storageNode == nil {
+		return &ClipView{Available: false, Reason: "未配置存储节点", AtMs: atMs}, nil
+	}
+	node, err := s.storageNode.Resolve(pick.StorageNodeID)
+	if err != nil || node == nil {
+		return &ClipView{Available: false, Reason: "存储节点不可用", AtMs: atMs}, nil
+	}
+	durMs := pick.EndTime - pick.StartTime
+	if durMs <= 0 && pick.TimeLen > 0 {
+		durMs = int64(pick.TimeLen * 1000)
+	}
+	if durMs <= 0 {
+		durMs = padMs * 2
+	}
+	relStart := clampInt64(atMs-padMs-pick.StartTime, 0, durMs)
+	relEnd := clampInt64(atMs+padMs-pick.StartTime, 0, durMs)
+	if relEnd <= relStart {
+		relEnd = clampInt64(relStart+1000, 0, durMs)
+	}
+	host := fmt.Sprintf("%s:%d", node.IP, node.HTTPPort)
+	path := fmt.Sprintf("/playback/%s_%d.flv", pick.Stream, pick.SlotID)
+	q := fmt.Sprintf("?start=%d&end=%d", relStart, relEnd)
+	return &ClipView{
+		Available:    true,
+		Flv:          "http://" + host + path + q,
+		WsFlv:        "ws://" + host + path + q,
+		Stream:       pick.Stream,
+		SlotID:       pick.SlotID,
+		SegmentStart: pick.StartTime,
+		SegmentEnd:   pick.EndTime,
+		AtMs:         atMs,
+		RelStartMs:   relStart,
+		RelEndMs:     relEnd,
+	}, nil
+}
+
+func absInt64(v int64) int64 {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+func clampInt64(v, lo, hi int64) int64 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}

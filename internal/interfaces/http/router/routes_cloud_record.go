@@ -22,6 +22,7 @@ func registerCloudRecord(parent *gin.RouterGroup, cloudRecordHandler *handler.Cl
 func registerPlaybackCloud(parent *gin.RouterGroup, h *handler.CloudRecordHandler) {
 	g := parent.Group("/resources/:id/playback/cloud")
 	g.GET("/segments", h.ResourceCloudSegments)
+	g.GET("/clip", h.ResourceCloudClip)
 	g.GET("/start", h.CloudStart)
 	g.GET("/stop", h.CloudStop)
 }
