@@ -93,7 +93,26 @@ docker run -d --name zws \
 | 5060 | UDP/TCP | GB28181 SIP 信令 |
 | 30000+ | UDP/TCP | 媒体 RTP（由 ZMS 管理） |
 
-## 9. 升级
+## 9. 数据清空 / 重建（大改动前）
+
+字段或表结构大改后，旧数据会干扰排障，可用一键脚本把 MySQL / Redis（以及可选的 MQTT / MinIO）清空并按当前 `sql/init_zws_mysql.sql` 重建：
+
+```bash
+bash tools/reset_data.sh --check    # 只检查连接与配置，不改动数据
+bash tools/reset_data.sh            # MySQL(zws 库DROP重建) + Redis(db7) + 先备份，交互确认
+bash tools/reset_data.sh --all      # 再加 MQTT retained 主题 + MinIO bucket 对象清理
+# make reset-data / make reset-data-all / make reset-data-force（最后一个危险：不确认不备份）
+```
+
+安全约定：
+
+- 默认**必须输入 `yes`** 才执行；只清本机/内网地址；MySQL 库里 `zws_*` 表不足 10 张会拒绝执行（防选错库）。
+- 备份写到 `.dev/backups/`（MySQL `mysqldump` + Redis RDB），确认新库无误前不要删。
+- MQTT/MinIO 不在仓库默认部署里，只有 `--all` 且检测到 `mosquitto_pub`/`mc` 与相应配置才处理；MQTT 只清 retained 消息，持久会话队列由 broker 管理界面确认。
+- 密码优先读环境变量（`MYSQL_PASSWORD`/`REDIS_PASSWORD`/`MQTT_USERNAME`/`MQTT_PASSWORD`/`MINIO_ACCESS_KEY`/`MINIO_SECRET_KEY`），否则从 `configs/config.yaml` 读取；Windows/Git Bash 会按常见路径自动找 `mysql.exe`。
+- 清空后重启服务（`./tools/dev.sh restart`），默认账号恢复为 `admin`/`admin`；老库如有 `sql/migrate_*.sql` 的历史补丁，重建后不再需要执行（init SQL 已含最新结构）。
+
+## 10. 升级
 
 1. 备份数据库。
 2. 拉取代码并更新子模块：`git pull && git submodule update --init --recursive`。
