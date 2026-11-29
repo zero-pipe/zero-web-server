@@ -168,17 +168,17 @@
   overflow: visible;
 }
 
-/* 视频台：深色监视器边框 + 内阴影，营造厚重感 */
+/* 视频台：去掉监视器深框，视频直接铺满面板（不再四边黑框） */
 .vms-player-dialog .player-stage {
   width: 100%;
   flex: 0 0 auto;
   display: block;
-  padding: 6px;
-  background: #12161d;
-  border: 1px solid #05070b;
-  border-radius: 14px;
+  padding: 0;
+  background: transparent;
+  border: none;
+  border-radius: 12px;
   overflow: hidden;
-  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  box-shadow: none;
   line-height: 0;
 }
 
@@ -187,7 +187,7 @@
   width: 100%;
   height: auto !important;
   margin: 0;
-  border-radius: 9px;
+  border-radius: 12px;
   overflow: hidden;
   background: transparent;
   line-height: 0;
@@ -255,11 +255,21 @@
   border: 1px solid rgba(234, 67, 53, 0.35);
 }
 
-/* 播放控制栏：融入监视器底部，深色控制条 */
-.vms-player-dialog .player-control-bar {
-  background: #1b222c;
-  border-top: 1px solid rgba(255, 255, 255, 0.06);
+/* 播放控制栏：浅色主题（与弹窗白底卡片一致），不再是深色条。
+   三级选择器确保压过 playerTabs.vue 里 scoped 的深色默认样式。 */
+.vms-player-dialog .player-tabs-wrapper .player-control-bar {
+  background: var(--vms-panel);
+  border-top: 1px solid var(--vms-border);
   padding: 8px 12px;
+}
+
+.vms-player-dialog .player-control-bar .pcb-btn {
+  color: var(--vms-muted);
+}
+
+.vms-player-dialog .player-control-bar .pcb-btn:hover {
+  background: var(--vms-accent-soft);
+  color: var(--vms-accent);
 }
 
 .vms-player-dialog .el-tabs--card > .el-tabs__header {
