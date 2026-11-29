@@ -54,7 +54,8 @@
                 v-if="streamInfo[i-1]"
                 :ref="'playerTabs' + i"
                 :show-tab="false"
-                :show-button="true"
+                :show-button="false"
+                :show-control-bar="true"
                 @playStatusChange="onPlayerPlayStatus(i - 1, $event)"
               />
               <!-- 单窗格关闭：悬停浮现（对齐 CS 客户端操作习惯） -->
