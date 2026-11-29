@@ -23,6 +23,9 @@
           :has-channel="true"
           :contextmenu="contextmenu"
           :tree-height="treeHeight"
+          :draggable="draggable"
+          @nodeDragStart="forwardDragStart"
+          @nodeDragEnd="forwardDragEnd"
           @clickEvent="treeNodeClickEvent"
           :default-expanded-keys="[]"
         />
@@ -35,6 +38,9 @@
           :has-channel="true"
           :contextmenu="contextmenu"
           :tree-height="treeHeight"
+          :draggable="draggable"
+          @nodeDragStart="forwardDragStart"
+          @nodeDragEnd="forwardDragEnd"
           @clickEvent="treeNodeClickEvent"
           :default-expanded-keys="[]"
         />
@@ -70,6 +76,11 @@ export default {
     contextmenu: {
       type: Array,
       default: null
+    },
+    // 是否允许把通道节点拖出树（分屏监控上墙用）。树内拖动重排始终被 allow-drop 禁止。
+    draggable: {
+      type: Boolean,
+      default: false
     }
   },
   data() {
@@ -150,6 +161,17 @@ export default {
     treeNodeClickEvent: function(data) {
       if (data.leaf || data.isLeaf || data.type === 1) {
         this.$emit('clickEvent', data.id)
+      }
+    },
+    /** 通道节点拖出树：仅通道（type===1）向上抛，目录节点忽略 */
+    forwardDragStart: function(data, ev) {
+      if (data && data.type === 1) {
+        this.$emit('treeDragStart', data, ev)
+      }
+    },
+    forwardDragEnd: function(data, ev) {
+      if (data && data.type === 1) {
+        this.$emit('treeDragEnd', data, ev)
       }
     },
     refresh: function(id) {

@@ -10,15 +10,9 @@
         @playStatusChange="onPlayStatusChange"
       />
     </div>
-    <!-- 播放控制栏：固定在画面下方，不再是悬浮在画面里的图标。 -->
+    <!-- 播放控制栏：固定在画面下方，不再是悬浮在画面里的图标。
+         直播预览不放暂停键（暂停直播没有意义，对齐 CS 客户端）。 -->
     <div v-if="showControlBar" class="player-control-bar">
-      <button
-        class="pcb-btn"
-        :title="playerPlaying ? '暂停' : '播放'"
-        @click="togglePlay"
-      >
-        <i :class="playerPlaying ? 'el-icon-video-pause' : 'el-icon-video-play'" />
-      </button>
       <button class="pcb-btn" title="截图" @click="doScreenshot">
         <i class="el-icon-camera" />
       </button>
@@ -329,35 +323,37 @@ export default {
   height: 100%;
 }
 
-/* 底部播放控制栏 */
+/* 底部播放控制栏：半透明玻璃条，柔和不抢画面 */
 .player-control-bar {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   padding: 6px 10px;
   flex-shrink: 0;
-  background: #2b333f;
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(18, 24, 32, 0.55);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
 }
 .pcb-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 34px;
-  height: 30px;
+  width: 32px;
+  height: 28px;
   padding: 0;
   border: none;
   outline: none;
   background: transparent;
-  color: #cfd6df;
+  color: rgba(214, 222, 232, 0.72);
   cursor: pointer;
-  border-radius: 6px;
-  font-size: 16px;
+  border-radius: 7px;
+  font-size: 15px;
   transition: background 0.15s, color 0.15s;
 }
 .pcb-btn:hover {
-  background: rgba(255, 255, 255, 0.12);
-  color: #fff;
+  background: rgba(138, 180, 248, 0.16);
+  color: #8ab4f8;
 }
 .pcb-spacer {
   flex: 1;

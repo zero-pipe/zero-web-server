@@ -49,6 +49,10 @@
         :data="treeData"
         :props="props"
         :default-expanded-keys="['']"
+        :draggable="!!draggable"
+        :allow-drop="() => false"
+        @node-drag-start="(n, e) => $emit('nodeDragStart', n.data, e)"
+        @node-drag-end="(n, e) => $emit('nodeDragEnd', n.data, e)"
         @node-contextmenu="contextmenuEventHandler"
         @node-click="nodeClickHandler"
       >
@@ -148,7 +152,7 @@ export default {
     DeviceSelectDialog,
     VueEasyTree, groupEdit
   },
-  props: ['edit', 'enableAddChannel', 'onChannelChange', 'showHeader', 'hasChannel', 'addChannelToGroup', 'treeHeight', 'showPosition', 'contextmenu'],
+  props: ['edit', 'enableAddChannel', 'onChannelChange', 'showHeader', 'hasChannel', 'addChannelToGroup', 'treeHeight', 'showPosition', 'contextmenu', 'draggable'],
   data() {
     return {
       props: {

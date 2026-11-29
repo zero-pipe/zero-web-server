@@ -2,7 +2,13 @@
   <div id="live" class="live-container">
     <div v-loading="loading" class="live-content" :class="{ 'sidebar-collapsed': !sidebarVisible }" element-loading-text="拼命加载中">
       <div class="device-tree-container-box" :class="{ 'device-tree-hidden': !sidebarVisible }">
-        <DeviceTree @clickEvent="clickEvent" :context-menu-event="contextMenuEvent" />
+        <DeviceTree
+          :context-menu-event="contextMenuEvent"
+          :draggable="true"
+          @clickEvent="clickEvent"
+          @treeDragStart="onTreeDragStart"
+          @treeDragEnd="onTreeDragEnd"
+        />
       </div>
       <div class="video-container">
         <div class="control-bar">
@@ -16,6 +22,13 @@
             <i class="iconfont icon-a-mti-9fenpingshi btn" :class="{active: spiltIndex === 3}" @click="spiltIndex=3" />
           </div>
           <div class="global-player-control">
+            <span
+              class="close-all-btn"
+              title="关闭全部窗格并断流"
+              @click="closeAllTiles"
+            >
+              <i class="el-icon-close" /> 全部关闭
+            </span>
           </div>
           <div class="fullscreen-control">
             <i class="el-icon-full-screen btn" @click="fullScreen()" />
@@ -34,6 +47,8 @@
               class="play-box"
               :class="getPlayerClass(spiltIndex, i)"
               @click="playerIdx = (i-1)"
+              @dragover.prevent
+              @drop.prevent.stop="onTileDrop(i - 1, $event)"
             >
               <PlayerTabs
                 v-if="streamInfo[i-1]"
@@ -42,6 +57,15 @@
                 :show-button="true"
                 @playStatusChange="onPlayerPlayStatus(i - 1, $event)"
               />
+              <!-- 单窗格关闭：悬停浮现（对齐 CS 客户端操作习惯） -->
+              <div
+                v-if="streamInfo[i-1]"
+                class="tile-close"
+                title="关闭该窗格"
+                @click.stop="closeTile(i - 1)"
+              >
+                <i class="el-icon-close" />
+              </div>
               <div
                 v-if="isPulling(i - 1)"
                 class="pull-countdown"
@@ -94,7 +118,7 @@
 <script>
 
 import PlayerTabs from '../common/playerTabs.vue'
-import { startResourceLive, resourceCommand } from '@/api/asset'
+import { startResourceLive, stopResourceLive, resourceCommand } from '@/api/asset'
 import DeviceTree from '../common/DeviceTree.vue'
 import channelPtzPanel from '../channel/common/channelPtzPanel.vue'
 import LivePtzPreset from './LivePtzPreset.vue'
@@ -110,6 +134,7 @@ export default {
     return {
       streamInfo: [null],
       videoTip: [''],
+      tileChannel: [],   // 每个窗格正在播放的通道 resourceId（用于单格关闭时断流）
       pullLoading: [],
       pullCountdown: [],
       pullCycle: [],
@@ -374,9 +399,12 @@ export default {
       this._lastPlayAt = now
       this.save(channelId)
       const idxTmp = this.playerIdx
+      this.$set(this.tileChannel, idxTmp, channelId)
       this.$set(this.streamInfo, idxTmp, null)
       this.$set(this.videoTip, idxTmp, '')
       this.startPullCountdown(idxTmp)
+      // 安防习惯：当前窗格已发起播放，选中态自动推进到下一个窗格（无空格则回绕）
+      this.advanceActiveTile()
       // channelId 即通道 resourceId，走统一资源取流（GB/ONVIF/插件通用），
       // 旧的国标专用接口对非国标通道会报“通道编号不完整”。
       startResourceLive(channelId)
@@ -406,6 +434,92 @@ export default {
           this.loading = false
           this._playBusy = false
         })
+    },
+    /** 选中态推进：优先推进到下一个「空窗格」，没有空格则顺序回绕 */
+    advanceActiveTile() {
+      const count = this.layout[this.spiltIndex].spilt
+      if (count <= 1) {
+        this.playerIdx = 0
+        return
+      }
+      for (let step = 1; step <= count; step++) {
+        const cand = (this.playerIdx + step) % count
+        if (!this.streamInfo[cand]) {
+          this.playerIdx = cand
+          return
+        }
+      }
+      // 全部在播：顺序回绕一格
+      this.playerIdx = (this.playerIdx + 1) % count
+    },
+    /** 关闭单个窗格：停倒计时 → 断流（释放设备/端口）→ 清窗格 → 选中它 */
+    closeTile(idx) {
+      this.stopPullCountdown(idx)
+      const channelId = this.tileChannel[idx]
+      if (channelId) {
+        // 断流失败不阻塞界面清理（流可能已被无人观看策略关掉）
+        stopResourceLive(String(channelId)).catch(() => {})
+        this.$set(this.tileChannel, idx, null)
+      }
+      const ref = this.$refs['playerTabs' + (idx + 1)]
+      const instance = ref instanceof Array ? ref[0] : ref
+      if (instance && instance.stop) {
+        instance.stop()
+      }
+      this.$set(this.streamInfo, idx, null)
+      this.$set(this.videoTip, idx, '')
+      this.clear(idx)
+      // 关掉后选中该空格，便于下一次点选；若全部已关，回到第一格
+      this.playerIdx = idx
+      const anyPlaying = (this.streamInfo || []).some(Boolean)
+      if (!anyPlaying) {
+        this.playerIdx = 0
+        this.currentChannelId = null
+      }
+    },
+    /** 全部关闭 */
+    closeAllTiles() {
+      const count = this.layout[this.spiltIndex].spilt
+      for (let i = 0; i < count; i++) {
+        if (this.streamInfo[i] || this.tileChannel[i]) {
+          this.closeTile(i)
+        }
+      }
+      this.playerIdx = 0
+      this.currentChannelId = null
+    },
+    /* ---------- 通道拖拽上墙（树 → 窗格） ---------- */
+    onTreeDragStart(nodeData) {
+      this._dragChannelId = nodeData && nodeData.type === 1 ? nodeData.id : null
+      this._dragHandled = false
+    },
+    onTreeDragEnd(nodeData, ev) {
+      // 兜底：若 drop 没有落在窗格上（drop 事件未触发），按指针位置找窗格
+      if (this._dragHandled || !this._dragChannelId || !ev) {
+        this._dragChannelId = null
+        return
+      }
+      const el = document.elementFromPoint(ev.clientX, ev.clientY)
+      const box = el && el.closest ? el.closest('.play-box') : null
+      if (box) {
+        const grid = box.parentElement
+        const boxes = grid ? Array.prototype.slice.call(grid.querySelectorAll(':scope > .play-box')) : []
+        const idx = boxes.indexOf(box)
+        if (idx >= 0) {
+          this.playerIdx = idx
+          this.currentChannelId = this._dragChannelId
+          this.sendDevicePush(this._dragChannelId)
+        }
+      }
+      this._dragChannelId = null
+    },
+    onTileDrop(idx) {
+      const channelId = this._dragChannelId
+      if (!channelId) return
+      this._dragHandled = true
+      this.playerIdx = idx
+      this.currentChannelId = channelId
+      this.sendDevicePush(channelId)
     },
     setPlayStream(streamInfo, idx) {
       this.$set(this.streamInfo, idx, streamInfo)
@@ -611,6 +725,65 @@ export default {
   align-items: center;
   gap: 6px;
   font-size: 14px;
+}
+
+/* 全部关闭：柔和文字按钮 */
+.close-all-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-right: 12px;
+  padding: 4px 12px;
+  font-size: 13px;
+  color: #5F6368;
+  background: #f1f3f4;
+  border: 1px solid #e8eaed;
+  border-radius: 999px;
+  cursor: pointer;
+  user-select: none;
+  transition: color 0.15s ease, background 0.15s ease;
+}
+
+.close-all-btn:hover {
+  color: #ea4335;
+  background: #fdeceb;
+  border-color: #f9d3d0;
+}
+
+/* 单窗格关闭：右上角悬停浮现的柔和玻璃按钮 */
+.tile-close {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 20;
+  width: 26px;
+  height: 26px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  color: rgba(255, 255, 255, 0.85);
+  background: rgba(15, 22, 30, 0.45);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.18s ease, background 0.18s ease;
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+}
+
+.tile-close i {
+  font-size: 14px;
+  line-height: 1;
+}
+
+.play-box:hover .tile-close {
+  opacity: 1;
+}
+
+.tile-close:hover {
+  background: rgba(234, 67, 53, 0.75);
+  border-color: rgba(255, 255, 255, 0.3);
 }
 
 .player-container {
