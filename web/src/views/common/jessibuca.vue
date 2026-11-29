@@ -221,7 +221,9 @@ export default {
         this.autoReplayCount += 1
         console.warn('[Jessibuca] loading timeout, auto replay #' + this.autoReplayCount)
       })
-      this.startBufferTrim(jessibuca)
+      // 缓冲修剪暂关闭：疑似它在 currentTime 6~9s 首次删缓冲（含 init/GOP）导致
+      // “放七八秒卡住”。先停掉验证是否由此引起，确认后再做安全版本。
+      // this.startBufferTrim(jessibuca)
       this.startStallWatchdog()
     },
     /**
