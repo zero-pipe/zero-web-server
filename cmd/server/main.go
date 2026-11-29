@@ -366,7 +366,7 @@ func main() {
 	})
 	streamPushService := streampushapp.NewService(streamPushRepo, mediaCluster, cfg.UserSettings.ServerID)
 	streamProxyService := streamproxyapp.NewService(streamProxyRepo, mediaCluster, cfg.UserSettings.ServerID)
-	recordPlanService := recordplanapp.NewService(recordPlanRepo, playService, publishRegistry, storageNodeService, onvifService, cfg.UserSettings.ServerID)
+	recordPlanService := recordplanapp.NewService(recordPlanRepo, playService, publishRegistry, storageNodeService, onvifService, assetService, assetRepo, cfg.UserSettings.ServerID)
 	recordPlanService.Start()
 	defer recordPlanService.Stop()
 

@@ -7,10 +7,12 @@ import (
 	"sync"
 	"time"
 
+	assetapp "zero-web-server/internal/application/asset"
 	onvifapp "zero-web-server/internal/application/onvif"
 	playapp "zero-web-server/internal/application/play"
 	publishauth "zero-web-server/internal/application/publishauth"
 	storagenodeapp "zero-web-server/internal/application/storagenode"
+	domainasset "zero-web-server/internal/domain/asset"
 	domainrecordplan "zero-web-server/internal/domain/recordplan"
 	"zero-web-server/internal/domain/shared"
 	"zero-web-server/internal/mediaurl"
@@ -37,6 +39,8 @@ type Service struct {
 	publish     *publishauth.PublishRegistry
 	storageNode *storagenodeapp.Service
 	onvif       *onvifapp.Service
+	asset       *assetapp.Service
+	assetRepo   domainasset.Repository
 	serverID    string
 	active      sync.Map // channelID -> streamKey "app/stream"
 	meta        sync.Map // channelID -> activeMeta
@@ -51,12 +55,15 @@ type activeMeta struct {
 	Sidecar    bool   // 旁路录制（zstorage）
 	ChannelKey string // 旁路：zstorage 的 channel_key（内码_内码）
 	StorageID  string // 旁路：存储节点 node_id
-	StartedZMS bool   // 旁路：是否已让 ZMS 出流（GB 才需要，停时要 StopPlay）
+	StartedZMS bool   // 旁路：是否已让 ZMS 出流（GB/插件才需要，停时要停源）
+	StartKind  string // 旁路起流方式："gb" / "plugin" / ""(onvif 直连，无需停源)
+	ResourceID string // 旁路 plugin：统一资源 id，用于 StopLive
 }
 
-func NewService(repo domainrecordplan.Repository, play *playapp.Service, publish *publishauth.PublishRegistry, storageNode *storagenodeapp.Service, onvif *onvifapp.Service, serverID string) *Service {
+func NewService(repo domainrecordplan.Repository, play *playapp.Service, publish *publishauth.PublishRegistry, storageNode *storagenodeapp.Service, onvif *onvifapp.Service, asset *assetapp.Service, assetRepo domainasset.Repository, serverID string) *Service {
 	return &Service{
-		repo: repo, play: play, publish: publish, storageNode: storageNode, onvif: onvif, serverID: serverID,
+		repo: repo, play: play, publish: publish, storageNode: storageNode, onvif: onvif,
+		asset: asset, assetRepo: assetRepo, serverID: serverID,
 		stopCh: make(chan struct{}),
 	}
 }
@@ -118,11 +125,14 @@ func (s *Service) tick() {
 }
 
 // canRecord 判定该通道在当前计划下是否应起录。
-// 旁路(有存储节点)：GB28181 需设备/GB 编号齐全；ONVIF 只需统一通道 ID（直连相机 RTSP）。
-// 本地 MP4：沿用原 GB28181 条件，不改变既有行为。
+// 旁路(有存储节点)：ONVIF 直连相机 RTSP、插件/SDK 经 ZMS 出流，都只需统一通道 ID；
+// GB28181 需设备/GB 编号齐全。本地 MP4：沿用原 GB28181 条件，不改变既有行为。
 func (s *Service) canRecord(ch domainrecordplan.ChannelRecord) bool {
-	if ch.StorageNodeID != "" && ch.Protocol == "onvif" {
-		return ch.ID > 0
+	if ch.StorageNodeID != "" {
+		switch ch.Protocol {
+		case "onvif", "plugin":
+			return ch.ID > 0
+		}
 	}
 	return ch.DataType == shared.ChannelDataTypeGB28181 && ch.DeviceID != "" && ch.GBDeviceID != ""
 }
@@ -161,8 +171,9 @@ func (s *Service) startRecord(ch domainrecordplan.ChannelRecord) {
 }
 
 // startSidecarRecording 在存储节点上按 channel_key 拉流旁路录 PS。
-// GB28181：先 StartPlay 让 ZMS 出流（StartedZMS=true），拉 ZMS 的 RTSP；
 // ONVIF：直接取相机原生 RTSP 直连录制，不经 ZMS。
+// 插件/SDK：借 asset 服务触发插件→ZMS 出流，再拉 ZMS 的 RTSP（StartedZMS=true，停时 StopLive）。
+// GB28181：先 StartPlay 让 ZMS 出流（StartedZMS=true），拉 ZMS 的 RTSP。
 func (s *Service) startSidecarRecording(ch domainrecordplan.ChannelRecord, app, stream string) {
 	node, err := s.storageNode.Resolve(ch.StorageNodeID)
 	if err != nil {
@@ -173,8 +184,10 @@ func (s *Service) startSidecarRecording(ch domainrecordplan.ChannelRecord, app, 
 	defer cancel()
 
 	var pullURL string
-	startedZMS := false
-	if ch.Protocol == "onvif" {
+	startKind := ""
+	resID := ""
+	switch ch.Protocol {
+	case "onvif":
 		if s.onvif == nil {
 			applog.Warnf("[record-plan] sidecar channel=%d: onvif 服务未注入，跳过", ch.ID)
 			return
@@ -185,18 +198,26 @@ func (s *Service) startSidecarRecording(ch domainrecordplan.ChannelRecord, app, 
 			return
 		}
 		pullURL = url
-	} else {
+		// onvif 直连相机，无需让 ZMS 出流，停时也无需停源。
+	case "plugin":
+		url, rid, perr := s.startPluginLive(ctx, ch)
+		if perr != nil {
+			applog.Warnf("[record-plan] sidecar channel=%d plugin 起流失败: %v", ch.ID, perr)
+			return
+		}
+		pullURL, resID, startKind = url, rid, "plugin"
+	default: // gb28181
 		content, perr := s.play.StartPlay(ctx, ch.DeviceID, ch.GBDeviceID)
 		if perr != nil {
 			applog.Warnf("[record-plan] sidecar channel=%d start play %s/%s: %v", ch.ID, ch.DeviceID, ch.GBDeviceID, perr)
 			return
 		}
-		startedZMS = true
+		startKind = "gb"
 		if content != nil {
 			pullURL = content.Rtsp
 		}
 		if pullURL == "" {
-			_ = s.play.StopPlay(ch.DeviceID, ch.GBDeviceID)
+			s.stopSidecarSource("gb", "", ch.DeviceID, ch.GBDeviceID)
 			applog.Warnf("[record-plan] sidecar channel=%d: ZMS 未返回 RTSP 拉流地址", ch.ID)
 			return
 		}
@@ -205,9 +226,7 @@ func (s *Service) startSidecarRecording(ch domainrecordplan.ChannelRecord, app, 
 	cli := storagekit.NewClient(node.IP, node.HTTPPort, node.Secret)
 	resp, rerr := cli.RecordStart(ctx, stream, pullURL)
 	if rerr != nil || resp.Code != 0 {
-		if startedZMS {
-			_ = s.play.StopPlay(ch.DeviceID, ch.GBDeviceID)
-		}
+		s.stopSidecarSource(startKind, resID, ch.DeviceID, ch.GBDeviceID)
 		msg := ""
 		if resp != nil {
 			msg = resp.Msg
@@ -219,9 +238,46 @@ func (s *Service) startSidecarRecording(ch domainrecordplan.ChannelRecord, app, 
 	s.meta.Store(ch.ID, activeMeta{
 		DeviceID: ch.DeviceID, ChannelID: ch.GBDeviceID,
 		App: app, Stream: stream,
-		Sidecar: true, ChannelKey: stream, StorageID: node.NodeID, StartedZMS: startedZMS,
+		Sidecar: true, ChannelKey: stream, StorageID: node.NodeID,
+		StartedZMS: startKind != "", StartKind: startKind, ResourceID: resID,
 	})
 	applog.Infof("[record-plan] sidecar recording start channel=%d proto=%s node=%s channel_key=%s", ch.ID, ch.Protocol, node.NodeID, stream)
+}
+
+// startPluginLive 借 asset 服务让插件/SDK 通道经 ZMS 出流，返回可拉流的 RTSP 地址与资源 id。
+func (s *Service) startPluginLive(ctx context.Context, ch domainrecordplan.ChannelRecord) (url, resID string, err error) {
+	if s.asset == nil || s.assetRepo == nil {
+		return "", "", fmt.Errorf("asset 服务未注入")
+	}
+	res, rerr := s.assetRepo.GetResourceByInternalCode(ch.InternalCode)
+	if rerr != nil || res == nil {
+		return "", "", fmt.Errorf("插件通道资源不存在: %s", ch.InternalCode)
+	}
+	content, cerr := s.asset.StartLive(ctx, res.ID, "")
+	if cerr != nil {
+		return "", res.ID, fmt.Errorf("插件起流失败: %w", cerr)
+	}
+	if content == nil || strings.TrimSpace(content.Rtsp) == "" {
+		_ = s.asset.StopLive(ctx, res.ID)
+		return "", res.ID, fmt.Errorf("插件未返回 RTSP 地址")
+	}
+	return content.Rtsp, res.ID, nil
+}
+
+// stopSidecarSource 停止侧路录制所依赖的源：gb→StopPlay，plugin→StopLive；onvif 直连无需停。
+func (s *Service) stopSidecarSource(kind, resID, deviceID, channelID string) {
+	switch kind {
+	case "gb":
+		if s.play != nil {
+			_ = s.play.StopPlay(deviceID, channelID)
+		}
+	case "plugin":
+		if s.asset != nil && strings.TrimSpace(resID) != "" {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			_ = s.asset.StopLive(ctx, resID)
+			cancel()
+		}
+	}
 }
 
 // ReconcileStorageNode 在某存储节点（zstorage）重启后，重建该节点上的旁路录制。
@@ -271,9 +327,7 @@ func (s *Service) stopRecord(channelID int) {
 				cancel()
 			}
 		}
-		if m.StartedZMS {
-			_ = s.play.StopPlay(m.DeviceID, m.ChannelID)
-		}
+		s.stopSidecarSource(m.StartKind, m.ResourceID, m.DeviceID, m.ChannelID)
 		applog.Infof("[record-plan] sidecar recording stop channel=%d channel_key=%s", channelID, m.ChannelKey)
 		return
 	}
